@@ -54,6 +54,7 @@ impl Default for Config {
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
@@ -63,6 +64,7 @@ pub fn data_dir() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")

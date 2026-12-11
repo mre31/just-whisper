@@ -373,13 +373,18 @@ fn spawn_with(
                     }
                 }
                 Command::Cancel => {
-                    drop(capture.take());
+                    let was_recording = capture.take().is_some();
                     drop(system_volume.take());
                     if config.load_on_press {
                         loading = None;
                     }
                     resident.finish_use(Instant::now());
-                    phase.store(IDLE, Ordering::SeqCst);
+                    // A stale Cancel must not reset the phase of a take whose
+                    // Start is still queued behind it; that take would then
+                    // ignore its own release and record until the time limit.
+                    if was_recording {
+                        phase.store(IDLE, Ordering::SeqCst);
+                    }
                     let _ = events.send(Event::Done("Kayıt iptal edildi".into()));
                 }
                 Command::Stop => {
@@ -400,7 +405,10 @@ fn spawn_with(
                             return Ok(String::new());
                         }
                         if resident.model.is_none() {
-                            let loader = loading.take().context("Model yükleme başlamadı")?;
+                            // A configuration change during the take may have dropped the loader.
+                            let loader = loading
+                                .take()
+                                .unwrap_or_else(|| load_model(&config, &events));
                             while !loader.is_finished() {
                                 if abort.load(Ordering::SeqCst) {
                                     return Ok(String::new());
