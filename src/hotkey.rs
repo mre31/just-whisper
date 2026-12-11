@@ -124,8 +124,11 @@ async fn watch_screen_lock(
             ))
         }
         .await;
-        locked.store(true, Ordering::SeqCst);
-        controller.cancel();
+        // Cancel once on the transition; repeating it every retry would keep
+        // setting the abort flag and emitting cancellation events.
+        if !locked.swap(true, Ordering::SeqCst) {
+            controller.cancel();
+        }
         if !reported {
             let _ = events.send(Event::Error(format!(
                 "Ekran kilidi durumu okunamadığı için AltGr devre dışı: {}",
