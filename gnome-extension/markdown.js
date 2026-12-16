@@ -80,7 +80,7 @@ function locateLinks(marked, links) {
             i++;
         }
     }
-    return {markup, links};
+    return {markup, links: links.filter(link => !link.dropped)};
 }
 
 const LINK_COLOR = '#9ac6ff';
@@ -104,6 +104,8 @@ function formatInline(text, links = []) {
     const tokens = [];
     // Source text of each token, so a link label can name what it shows.
     const sources = [];
+    // The link each token registered, if any.
+    const tokenLinks = [];
     const TOKEN = /\u0000T(\d+)\u0000/g;
     const source = text => text.replace(TOKEN, (_m, i) => sources[Number(i)] ?? '');
     const hold = (markup, link = null, raw = '') => {
@@ -113,6 +115,7 @@ function formatInline(text, links = []) {
         }
         tokens.push(markup);
         sources.push(raw);
+        tokenLinks.push(link);
         return `\u0000T${tokens.length - 1}\u0000`;
     };
 
@@ -128,7 +131,12 @@ function formatInline(text, links = []) {
     work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, target) => {
         if (!isTarget(target))
             return match;
-        // The label may hold inline code tokens. They expand below.
+        // The label may hold inline code tokens. They expand below. An explicit
+        // link owns its label: a path inside it is not a second link.
+        for (const [, i] of label.matchAll(TOKEN)) {
+            if (tokenLinks[Number(i)])
+                tokenLinks[Number(i)].dropped = true;
+        }
         return hold(`<span foreground="${LINK_COLOR}">${escapePango(label)}</span>`,
             {text: source(label), target}, source(label));
     });

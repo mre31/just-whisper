@@ -112,4 +112,8 @@ const [, , codedPlain] = Pango.parse_markup(coded.markup, -1, '\0');
 const foo = coded.links.find(l => l.target === 'https://example.com/foo');
 check(foo.text === 'foo()' && codedPlain.slice(foo.start, foo.end).includes('foo()'),
     `Code link span: ${JSON.stringify(foo)} in "${codedPlain}"`);
+// An explicit link wins over a path written inside its label.
+const owned = renderMarkdown('[`/tmp/file.txt`](https://example.com/doc)');
+check(owned.links.length === 1 && owned.links[0].target === 'https://example.com/doc',
+    `Owned label: ${JSON.stringify(owned.links)}`);
 console.log('Markdown OK');

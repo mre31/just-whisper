@@ -419,6 +419,9 @@ fn get(url: &str, limit: u64) -> Result<Response> {
             // --disable must come first: a ~/.curlrc with `location` would
             // follow redirects past the per-hop address check.
             .arg("--disable")
+            // A proxy would resolve the host itself and skip the pinned,
+            // checked address. Images always connect directly.
+            .args(["--noproxy", "*"])
             .args(["--silent", "--show-error", "--compressed"])
             .args([
                 "--proto",
