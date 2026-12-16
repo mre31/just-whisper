@@ -16,6 +16,8 @@ pub enum AsrBackend {
     #[default]
     Whisper,
     Qwen3,
+    #[serde(rename = "gemini-transcribe-live-1")]
+    Gemini,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,6 +88,7 @@ impl Config {
             bail!("Modeli bellekte tutma süresi en fazla 24 saat olabilir");
         }
         let model_exists = match self.asr_backend {
+            AsrBackend::Gemini => true,
             AsrBackend::Whisper => self.model_path.is_file(),
             AsrBackend::Qwen3 => {
                 self.model_path.join(".ready").is_file()
@@ -102,10 +105,10 @@ impl Config {
         if self.language != "auto" && whisper_rs::get_lang_id(&self.language).is_none() {
             bail!("Geçersiz dil kodu: {}", self.language);
         }
-        if self.asr_backend == AsrBackend::Qwen3
+        if self.asr_backend != AsrBackend::Whisper
             && !["tr", "en", "auto"].contains(&self.language.as_str())
         {
-            bail!("Qwen için Türkçe, İngilizce veya Otomatik dil seçin");
+            bail!("Bu model için Türkçe, İngilizce veya Otomatik dil seçin");
         }
         if !["ctrl-v", "ctrl-shift-v"].contains(&self.paste_shortcut.as_str()) {
             bail!("Geçersiz yapıştırma kısayolu");

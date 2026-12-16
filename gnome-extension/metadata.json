@@ -1,8 +1,8 @@
 {
   "uuid": "just-whisper@local",
   "name": "Just Whisper overlay",
-  "description": "Focus-free recording pill and processing spinner for Just Whisper.",
-  "shell-version": ["48", "49", "50"],
-  "version": 1
+  "description": "Liquid recording and processing indicator below the GNOME clock.",
+  "shell-version": ["48", "49", "50", "51"],
+  "version": 3
 }
 

@@ -14,6 +14,7 @@ vulkan = ["whisper-rs-sys/vulkan"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "global_shortcuts"] }
 evdev = "0.13"
 # Pin the native DFN3 runtime and its embedded model together.
@@ -22,10 +23,13 @@ futures-util = "0.3"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 libc = "0.2"
 ndarray = "0.15"
+rubato = "0.14"
 rustfft = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "macros", "time", "process", "io-util"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # Match libDF's tested Tract API and ndarray version. Later patch releases
 # changed these APIs; keep these constraints even though used through libDF.
 tract-core = "=0.21.4"

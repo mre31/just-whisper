@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::{
-    io::Write,
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
@@ -21,25 +21,27 @@ pub fn start_paste_service() -> Result<()> {
     Ok(())
 }
 
+// keyd can re-emit our ydotool events on its own keyboard.
+pub static SENDING_CHORD: AtomicBool = AtomicBool::new(false);
+
 /// Clipboard + a physical paste chord preserves Turkish/Unicode on any layout.
-pub fn insert(text: &str, paste_shortcut: &str) -> Result<()> {
+pub fn insert(text: &str, paste_shortcut: &str, wait_ready: &dyn Fn() -> bool) -> Result<()> {
     let text = text.trim_end();
     if text.is_empty() {
         return Ok(());
     }
     let text = format!("{text} ");
-    let mut copy = Command::new("wl-copy")
-        .args(["--type", "text/plain;charset=utf-8"])
-        .stdin(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("wl-copy başlatılamadı")?;
-    let write = copy.stdin.take().unwrap().write_all(text.as_bytes());
-    // wl-copy forks a clipboard owner. Wait for the original process only;
-    // a captured stderr pipe can otherwise stay open in the clipboard owner.
-    let result = copy.wait()?;
-    write.context("Metin panoya gönderilemedi")?;
-    if !result.success() {
+    if !wait_ready() {
+        return Ok(());
+    }
+    let result = crate::process::bounded(
+        "wl-copy",
+        &["--type", "text/plain;charset=utf-8"],
+        Some(text.as_bytes()),
+        Duration::from_secs(2),
+    )
+    .context("Metin panoya gönderilemedi")?;
+    if !result.status.success() {
         bail!("Panoya kopyalama başarısız. wl-copy çıktısını kontrol edin.");
     }
     // wl-copy may briefly focus a helper surface. Its parent exits before
@@ -50,11 +52,16 @@ pub fn insert(text: &str, paste_shortcut: &str) -> Result<()> {
     } else {
         vec!["29:1", "47:1", "47:0", "29:0"]
     };
-    let result = Command::new("ydotool")
-        .args(["key", "--key-delay", "25"])
-        .args(keys)
-        .output()
-        .context("ydotool başlatılamadı. Metin panoda.")?;
+    // Another press may have arrived while the compositor restored focus.
+    if !wait_ready() {
+        return Ok(());
+    }
+    let mut args = vec!["key", "--key-delay", "12"];
+    args.extend(keys);
+    SENDING_CHORD.store(true, Ordering::SeqCst);
+    let result = crate::process::bounded("ydotool", &args, None, Duration::from_secs(2));
+    SENDING_CHORD.store(false, Ordering::SeqCst);
+    let result = result.context("ydotool çalıştırılamadı. Metin panoda.")?;
     if !result.status.success() {
         bail!(
             "ydotool yazamadı. Metin panoda; elle yapıştırabilirsiniz. ydotoold servisini kontrol edin. {}",
@@ -117,7 +124,7 @@ mod tests {
             entry.set_text("");
             let text = format!("{i}: Türkçe ığüşöç İĞÜŞÖÇ 🎤");
             let expected = format!("{text} ");
-            let worker = std::thread::spawn(move || insert(&text, "ctrl-v"));
+            let worker = std::thread::spawn(move || insert(&text, "ctrl-v", &|| true));
             assert!(
                 pump_until(|| worker.is_finished()),
                 "Paste command timed out"

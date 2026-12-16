@@ -55,6 +55,7 @@ async fn run(
             break;
         };
         while commands.try_recv().is_ok() {}
+        trace!("shortcut.start mode={mode:?}");
         let result = match mode {
             HotkeyMode::Portal => {
                 run_portal(controller.clone(), events, &mut commands, &mut modes).await
@@ -80,6 +81,7 @@ async fn run(
             }
         };
         if let Err(error) = result {
+            trace!("shortcut.failed mode={mode:?}");
             let _ = events.send(Event::Error(format!(
                 "Global kısayol kullanılamıyor: {error:#}"
             )));
@@ -111,9 +113,11 @@ async fn watch_screen_lock(
             .await?;
             let mut changes = proxy.receive_signal("ActiveChanged").await?;
             let active: bool = proxy.call("GetActive", &()).await?;
+            trace!("screen.locked active={active}");
             locked.store(active, Ordering::SeqCst);
             while let Some(signal) = changes.next().await {
                 let (active,): (bool,) = signal.body().deserialize()?;
+                trace!("screen.locked active={active}");
                 locked.store(active, Ordering::SeqCst);
                 if active {
                     controller.cancel();
@@ -130,6 +134,7 @@ async fn watch_screen_lock(
             controller.cancel();
         }
         if !reported {
+            trace!("screen.lock_watch_failed");
             let _ = events.send(Event::Error(format!(
                 "Ekran kilidi durumu okunamadığı için AltGr devre dışı: {}",
                 result.unwrap_err()

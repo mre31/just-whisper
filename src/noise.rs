@@ -2,6 +2,7 @@ use crate::audio;
 use anyhow::{Context, Result, ensure};
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
+use rubato::{FftFixedInOut, Resampler};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Owned by the engine thread. The pristine model is never processed so every
@@ -47,15 +48,7 @@ impl Processor {
     fn enhance(&mut self, samples: &[f32], abort: &AtomicBool) -> Result<Vec<f32>> {
         check_cancelled(abort)?;
         if self.template.is_none() {
-            // Disable the optional post-filter to avoid extra speech distortion.
-            let model = DfTract::new(DfParams::default(), &RuntimeParams::default()).context(
-                "DeepFilterNet3 yüklenemedi. Gürültü azaltmayı ayarlardan kapatabilirsiniz",
-            )?;
-            ensure!(
-                model.sr == audio::CAPTURE_RATE,
-                "DeepFilterNet3 örnekleme hızı uyumsuz"
-            );
-            self.template = Some(model);
+            self.template = Some(new_filter()?);
         }
         let mut model = self.template.as_ref().unwrap().clone();
         let delay = model.fft_size - model.hop_size + model.lookahead * model.hop_size;
@@ -67,6 +60,87 @@ impl Processor {
             Ok(())
         })
         .context("DeepFilterNet3 ses temizleme işlemi tamamlanamadı")
+    }
+}
+
+fn new_filter() -> Result<DfTract> {
+    // Disable the optional post-filter to avoid extra speech distortion.
+    let model = DfTract::new(DfParams::default(), &RuntimeParams::default())
+        .context("DeepFilterNet3 yüklenemedi. Gürültü azaltmayı ayarlardan kapatabilirsiniz")?;
+    ensure!(
+        model.sr == audio::CAPTURE_RATE,
+        "DeepFilterNet3 örnekleme hızı uyumsuz"
+    );
+    Ok(model)
+}
+
+/// Keep the filter and resampler state across packets of a single live take.
+pub struct LiveProcessor {
+    filter: Option<DfTract>,
+    resampler: FftFixedInOut<f32>,
+    delay: usize,
+    skip: usize,
+    pending: Vec<f32>,
+}
+
+impl LiveProcessor {
+    pub fn new(enabled: bool) -> Result<Self> {
+        let filter = enabled.then(new_filter).transpose()?;
+        let hop = filter.as_ref().map_or(480, |f| f.hop_size);
+        let delay = filter
+            .as_ref()
+            .map_or(0, |f| f.fft_size - f.hop_size + f.lookahead * f.hop_size);
+        // Rubato 0.14 sizes this FFT in output frames for 48 → 16 kHz.
+        let resampler = FftFixedInOut::new(audio::CAPTURE_RATE, audio::SAMPLE_RATE, hop / 3, 1)?;
+        ensure!(
+            resampler.input_frames_next() == hop,
+            "Geçersiz ses çerçevesi"
+        );
+        let skip = delay / 3 + resampler.output_delay();
+        Ok(Self {
+            filter,
+            resampler,
+            delay: skip,
+            skip,
+            pending: Vec::new(),
+        })
+    }
+
+    pub fn push(&mut self, samples: &[f32], last: bool, abort: &AtomicBool) -> Result<Vec<f32>> {
+        self.pending.extend_from_slice(samples);
+        let hop = self.resampler.input_frames_next();
+        let mut out = Vec::new();
+        let mut filtered = vec![0.0; hop];
+        let mut frame = self.resampler.output_buffer_allocate(true);
+        // Flush both delays with silence. Trim the padding after the last real sample.
+        let remaining = self.pending.len().div_ceil(3);
+        if last {
+            let len = self.pending.len() + 3 * self.delay;
+            self.pending.resize(len.next_multiple_of(hop), 0.0);
+        }
+        let skip_before = self.skip;
+        for input in self.pending.chunks_exact(hop) {
+            check_cancelled(abort)?;
+            let input = if let Some(filter) = &mut self.filter {
+                filter.process(
+                    ArrayView2::from_shape((1, hop), input)?,
+                    ArrayViewMut2::from_shape((1, hop), &mut filtered)?,
+                )?;
+                &filtered[..]
+            } else {
+                input
+            };
+            self.resampler
+                .process_into_buffer(&[input], &mut frame, None)?;
+            let skip = self.skip.min(frame[0].len());
+            self.skip -= skip;
+            out.extend_from_slice(&frame[0][skip..]);
+        }
+        self.pending.drain(..self.pending.len() / hop * hop);
+        if last {
+            out.truncate(remaining + self.delay - skip_before);
+        }
+        Ok(out)
     }
 }
 
@@ -110,6 +184,33 @@ fn enhance_frames(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn live_packets_preserve_duration_and_flush_the_tail() {
+        let abort = AtomicBool::new(false);
+        let input: Vec<_> = (0..12007).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
+        for enabled in [false, true] {
+            let mut processor = LiveProcessor::new(enabled).unwrap();
+            let mut output = Vec::new();
+            for packet in input.chunks(713) {
+                output.extend(processor.push(packet, false, &abort).unwrap());
+            }
+            assert!(!output.is_empty());
+            output.extend(processor.push(&[], true, &abort).unwrap());
+            assert_eq!(output.len(), input.len().div_ceil(3));
+            assert!(output.iter().all(|x| x.is_finite()));
+            if !enabled {
+                let reference = df::transforms::resample(
+                    ArrayView2::from_shape((1, input.len()), &input).unwrap(),
+                    audio::CAPTURE_RATE,
+                    audio::SAMPLE_RATE,
+                    Some(160),
+                )
+                .unwrap();
+                assert_eq!(output, reference.as_slice().unwrap());
+            }
+        }
+    }
 
     #[test]
     fn partial_frames_and_delay_preserve_first_and_last_samples() {

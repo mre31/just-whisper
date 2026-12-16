@@ -4,8 +4,9 @@ use crate::{
     autostart,
     config::{self, AsrBackend, Config, HotkeyMode},
     engine::{self, Event},
-    hotkey,
+    gemini, hotkey,
     models::{self, MODELS},
+    tray::TrayIcon,
 };
 use gtk::{
     cairo,
@@ -22,22 +23,46 @@ use std::{
 const CSS: &str = include_str!("style.css");
 const RETENTION_SECONDS: &[u64] = &[0, 60, 300, 600, 1800];
 
-fn model_index(path: &std::path::Path) -> u32 {
+fn rolling_words(text: &str) -> (u32, Vec<String>) {
+    let words = text.split_whitespace();
+    let offset = words.clone().count().saturating_sub(7);
+    let tail = words
+        .skip(offset)
+        .map(|word| {
+            word.chars()
+                .filter(|ch| !ch.is_control())
+                .take(80)
+                .collect()
+        })
+        .collect();
+    (offset as u32, tail)
+}
+
+fn model_index(backend: AsrBackend, path: &std::path::Path) -> u32 {
     MODELS
         .iter()
-        .position(|spec| path.file_name() == spec.path().file_name())
+        .position(|spec| {
+            spec.backend == backend
+                && (backend == AsrBackend::Gemini || path.file_name() == spec.path().file_name())
+        })
         .map(|index| index as u32)
         .unwrap_or(MODELS.len() as u32)
 }
 
-fn model_selector(entry: &gtk::Entry) -> gtk::DropDown {
+fn model_selector(entry: &gtk::Entry, backend: AsrBackend) -> gtk::DropDown {
     let mut titles = MODELS.iter().map(|spec| spec.title).collect::<Vec<_>>();
     titles.push("Özel Whisper dosyası…");
     let choice = gtk::DropDown::from_strings(&titles);
-    choice.set_selected(model_index(std::path::Path::new(entry.text().as_str())));
+    choice.set_selected(model_index(
+        backend,
+        std::path::Path::new(entry.text().as_str()),
+    ));
     let path = entry.clone();
     choice.connect_selected_notify(move |choice| {
         if let Some(spec) = MODELS.get(choice.selected() as usize) {
+            if spec.backend == AsrBackend::Gemini {
+                return;
+            }
             let target = spec.path();
             if path.text().as_str() != target.to_string_lossy() {
                 path.set_text(&target.to_string_lossy());
@@ -47,10 +72,10 @@ fn model_selector(entry: &gtk::Entry) -> gtk::DropDown {
     choice
 }
 
-fn active_model_text(path: &std::path::Path) -> String {
+fn active_model_text(config: &Config) -> String {
+    let path = &config.model_path;
     let name = MODELS
-        .iter()
-        .find(|spec| path.file_name() == spec.path().file_name())
+        .get(model_index(config.asr_backend, path) as usize)
         .map(|spec| spec.title.to_owned())
         .unwrap_or_else(|| {
             path.file_name()
@@ -119,7 +144,7 @@ const PAGES: &[(&str, &str, &str, &str)] = &[
         "model",
         "Konuşma modeli",
         "audio-input-microphone-symbolic",
-        "whisper model dosya indir dil türkçe english otomatik",
+        "whisper qwen gemini bulut api anahtar model dosya indir dil türkçe english otomatik",
     ),
     (
         "audio",
@@ -168,6 +193,8 @@ struct SettingsUi {
     model_path: gtk::Entry,
     browse: gtk::Button,
     model_choice: gtk::DropDown,
+    gemini_key: gtk::PasswordEntry,
+    activate_gemini: gtk::Button,
     download: gtk::Button,
     cancel_download: gtk::Button,
     progress: gtk::ProgressBar,
@@ -187,6 +214,14 @@ struct SettingsUi {
     test: gtk::Button,
     cancel: gtk::Button,
     quit: gtk::Button,
+}
+
+fn backend_status(config: &Config) -> &'static str {
+    if config.asr_backend == AsrBackend::Gemini {
+        "Google Gemini · Bulut"
+    } else {
+        "Model henüz yüklenmedi"
+    }
 }
 
 fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) -> SettingsUi {
@@ -316,12 +351,16 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
     let model = page(&stack, "model", "Konuşma modeli");
     let model_card = card("Konuşma modeli");
     let model_path = gtk::Entry::builder()
-        .text(initial.model_path.to_string_lossy())
+        .text(if initial.asr_backend == AsrBackend::Gemini {
+            "".into()
+        } else {
+            initial.model_path.to_string_lossy()
+        })
         .hexpand(true)
         .placeholder_text("GGML model dosyasının yolu")
         .build();
     model_path.update_property(&[gtk::accessible::Property::Label("Model dosyası")]);
-    let model_choice = model_selector(&model_path);
+    let model_choice = model_selector(&model_path, initial.asr_backend);
     let download = gtk::Button::with_label("Tekrar dene");
     download.set_visible(false);
     let cancel_download = gtk::Button::with_label("Durdur");
@@ -332,9 +371,41 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
     downloads.append(&cancel_download);
     model_card.append(&row(
         "Model",
-        "Seçilen model otomatik indirilir ve etkinleşir.",
+        "Yerel modeller otomatik indirilir ve etkinleşir.",
         &downloads,
     ));
+    let cloud = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    cloud.add_css_class("setting-row");
+    let notice = label(
+        "Gemini, kayıt sırasında sesi Google’a gönderir. İnternet ve API anahtarı gerekir. Kullanım ücretli olabilir.",
+        "row-title",
+    );
+    notice.set_wrap(true);
+    notice.set_max_width_chars(55);
+    cloud.append(&notice);
+    let key_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let gemini_key = gtk::PasswordEntry::builder()
+        .placeholder_text("Gemini API anahtarı")
+        .hexpand(true)
+        .show_peek_icon(true)
+        .build();
+    gemini_key.update_property(&[gtk::accessible::Property::Label("Gemini API anahtarı")]);
+    let activate_gemini = gtk::Button::with_label("Etkinleştir");
+    model_choice
+        .bind_property("sensitive", &key_row, "sensitive")
+        .sync_create()
+        .build();
+    key_row.append(&gemini_key);
+    key_row.append(&activate_gemini);
+    cloud.append(&key_row);
+    let hint = label(
+        "Anahtar GNOME Anahtarlığı’na kaydedilir. Kayıtlı anahtarı veya GEMINI_API_KEY değerini kullanmak için boş bırakın.",
+        "muted",
+    );
+    hint.set_wrap(true);
+    hint.set_max_width_chars(55);
+    cloud.append(&hint);
+    model_card.append(&cloud);
     let model_note = label(
         "Qwen ilk seçimde yerel çalışma ortamını da kurar. İndirmeden sonra çevrimdışı çalışır.",
         "info-note",
@@ -361,11 +432,23 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
     custom.set_visible(model_choice.selected() == MODELS.len() as u32);
     custom.set_expanded(true);
     let custom_row = custom.clone();
+    let note = model_note.clone();
+    let key = gemini_key.clone();
+    cloud.set_visible(initial.asr_backend == AsrBackend::Gemini);
+    note.set_visible(initial.asr_backend != AsrBackend::Gemini);
     model_choice.connect_selected_notify(move |choice| {
         custom_row.set_visible(choice.selected() == MODELS.len() as u32);
+        let selected = MODELS
+            .get(choice.selected() as usize)
+            .is_some_and(|s| s.backend == AsrBackend::Gemini);
+        cloud.set_visible(selected);
+        note.set_visible(!selected);
+        if !selected {
+            key.set_text("");
+        }
     });
     model_card.append(&custom);
-    let active_model = label(&active_model_text(&initial.model_path), "muted");
+    let active_model = label(&active_model_text(initial), "muted");
     active_model.set_wrap(true);
     active_model.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     active_model.set_max_width_chars(60);
@@ -438,7 +521,7 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         "Whisper Vulkan, Qwen CUDA kullanır. GPU bulunamazsa CPU ile çalışır.",
         &gpu,
     ));
-    let backend_label = label("Model henüz yüklenmedi", "muted");
+    let backend_label = label(backend_status(initial), "muted");
     backend_label.set_wrap(true);
     backend_label.set_max_width_chars(36);
     compute.append(&row("Kullanılan aygıt", "", &backend_label));
@@ -478,6 +561,19 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
     lazy.connect_active_notify(move |toggle| duration_control.set_sensitive(toggle.is_active()));
     memory.append(&row("Modeli bellekte tutma süresi", "Son kullanımdan sonra bu süre boyunca hazır kalır. GPU kullanırken VRAM, CPU kullanırken RAM ayrılır.", &retention));
     performance.append(&memory);
+    let gpu_control = gpu.clone();
+    let set_local = move |local| {
+        gpu_control.set_sensitive(local);
+        memory.set_sensitive(local);
+    };
+    set_local(initial.asr_backend != AsrBackend::Gemini);
+    model_choice.connect_selected_notify(move |choice| {
+        set_local(
+            !MODELS
+                .get(choice.selected() as usize)
+                .is_some_and(|s| s.backend == AsrBackend::Gemini),
+        );
+    });
 
     let application = page(&stack, "application", "Uygulama");
     let startup_card = card("Başlangıç");
@@ -620,6 +716,8 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         model_path,
         browse,
         model_choice,
+        gemini_key,
+        activate_gemini,
         download,
         cancel_download,
         progress,
@@ -669,7 +767,12 @@ struct ModelManager {
 
 impl ModelManager {
     fn new(ui: &SettingsUi) -> Self {
-        Self::new_with(ui, |spec, cancel, sender| {
+        Self::new_with(ui, |spec, cancel, sender, key| {
+            if spec.backend == AsrBackend::Gemini {
+                return gemini::configure(key)
+                    .map(|_| spec.path())
+                    .map_err(|error| format!("{error:#}"));
+            }
             models::prepare(spec, cancel, |progress| {
                 let _ = sender.send(ModelDownloadEvent::Progress(progress));
             })
@@ -683,6 +786,7 @@ impl ModelManager {
             &'static models::ModelSpec,
             &std::sync::atomic::AtomicBool,
             &mpsc::Sender<ModelDownloadEvent>,
+            &str,
         ) -> Result<std::path::PathBuf, String>
         + Send
         + Sync
@@ -710,25 +814,40 @@ impl ModelManager {
         let status_label = status.clone();
         let failed = failed_model.clone();
         let prepare = Arc::new(prepare);
-        model_choice.connect_selected_notify(move |choice| {
+        let key_entry = ui.gemini_key.clone();
+        let start = Rc::new(move |choice: &gtk::DropDown, explicit: bool| {
             if guard.get() {
                 return;
             }
             failed.set(None);
+            retry.set_visible(false);
             let Some(spec) = MODELS.get(choice.selected() as usize) else {
                 return;
             };
+            let cloud = spec.backend == AsrBackend::Gemini;
+            if cloud != explicit || !choice.is_sensitive() {
+                return;
+            }
+            let key = if cloud {
+                key_entry.text().to_string()
+            } else {
+                String::new()
+            };
+            key_entry.set_text("");
             if let Some(previous) = job.borrow_mut().take() {
                 previous.cancel.store(true, Ordering::SeqCst);
             }
             queued.borrow_mut().take();
-            retry.set_visible(false);
             choice.set_sensitive(false);
-            stop_button.set_visible(true);
+            stop_button.set_visible(!cloud);
             p.set_visible(true);
-            p.set_text(Some("Model hazırlanıyor…"));
-            status_label
-                .set_text("Seçilen model hazırlanıyor. Hazır olunca otomatik etkinleşecek.");
+            if cloud {
+                p.set_text(Some("API anahtarı alınıyor…"));
+            } else {
+                p.set_text(Some("Model hazırlanıyor…"));
+                status_label
+                    .set_text("Seçilen model hazırlanıyor. Hazır olunca otomatik etkinleşecek.");
+            }
             let (sender, receiver) = mpsc::channel();
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = cancel.clone();
@@ -739,10 +858,15 @@ impl ModelManager {
             });
             let prepare = prepare.clone();
             std::thread::spawn(move || {
-                let result = prepare(spec, &flag, &sender);
+                let result = prepare(spec, &flag, &sender, &key);
                 let _ = sender.send(ModelDownloadEvent::Finished(result));
             });
         });
+        let select = start.clone();
+        model_choice.connect_selected_notify(move |choice| select(choice, false));
+        let choice = model_choice.clone();
+        ui.activate_gemini
+            .connect_clicked(move |_| start(&choice, true));
         let job = download_job.clone();
         cancel_download.connect_clicked(move |_| {
             if let Some(job) = job.borrow().as_ref() {
@@ -841,11 +965,14 @@ impl ModelManager {
                     self.model_choice.set_sensitive(true);
                     self.status.set_text(&error);
                     self.status.add_css_class("error");
+                    if MODELS[index as usize].backend == AsrBackend::Gemini {
+                        return None;
+                    }
                     self.download.set_visible(true);
                     self.failed_model.set(Some(index));
                     self.switching.set(true);
                     self.model_choice
-                        .set_selected(model_index(&saved.model_path));
+                        .set_selected(model_index(saved.asr_backend, &saved.model_path));
                     self.model_path
                         .set_text(&saved.model_path.to_string_lossy());
                     self.switching.set(false);
@@ -858,8 +985,7 @@ impl ModelManager {
             next.asr_backend = backend;
             match next.validate().and_then(|_| persist(&next)) {
                 Ok(()) => {
-                    self.active_model
-                        .set_text(&active_model_text(&next.model_path));
+                    self.active_model.set_text(&active_model_text(&next));
                     activated = Some(next);
                     self.status.set_text("Seçilen model etkinleştirildi.");
                     self.status.remove_css_class("error");
@@ -870,7 +996,7 @@ impl ModelManager {
                     self.status.add_css_class("error");
                     self.switching.set(true);
                     self.model_choice
-                        .set_selected(model_index(&saved.model_path));
+                        .set_selected(model_index(saved.asr_backend, &saved.model_path));
                     self.model_path
                         .set_text(&saved.model_path.to_string_lossy());
                     self.switching.set(false);
@@ -964,6 +1090,14 @@ pub fn build(app: &gtk::Application, background: bool) {
         Ok(config) => (config, None),
         Err(e) => (Config::default(), Some(format!("{e:#}"))),
     };
+    trace!(
+        "app.start backend={:?} hotkey={:?} noise={} overlay={} duck={}",
+        initial.asr_backend,
+        initial.hotkey_mode,
+        initial.noise_reduction,
+        initial.overlay,
+        initial.system_volume_percent
+    );
     let saved = Rc::new(RefCell::new(initial.clone()));
     let controller = engine::spawn(initial.clone(), events.clone());
     let hotkey = hotkey::spawn(controller.clone(), events.clone(), initial.hotkey_mode);
@@ -1029,7 +1163,9 @@ pub fn build(app: &gtk::Application, background: bool) {
 
     let gesture = gtk::GestureClick::new();
     let c = controller.clone();
-    gesture.connect_pressed(move |_, _, _, _| c.start());
+    gesture.connect_pressed(move |_, _, _, _| {
+        c.start();
+    });
     let c = controller.clone();
     gesture.connect_released(move |_, _, _, _| c.stop());
     let c = controller.clone();
@@ -1098,6 +1234,11 @@ pub fn build(app: &gtk::Application, background: bool) {
 
     // The application stays resident while its settings window is hidden.
     let hold = Rc::new(RefCell::new(Some(app.hold())));
+    let tray = TrayIcon::new(app, &window, !background);
+    let tray_visibility = tray.clone();
+    window.connect_visible_notify(move |window| {
+        tray_visibility.set_window_visible(window.is_visible());
+    });
     window.connect_close_request(|window| {
         window.set_visible(false);
         glib::Propagation::Stop
@@ -1106,10 +1247,13 @@ pub fn build(app: &gtk::Application, background: bool) {
     let keepalive = hold.clone();
     let h = hotkey.clone();
     let job = model_manager.download_job.clone();
+    let tray_shutdown = tray.clone();
     app.connect_shutdown(move |_| {
         if let Some(job) = job.borrow().as_ref() {
             job.cancel.store(true, Ordering::SeqCst);
         }
+        trace!("app.shutdown");
+        tray_shutdown.shutdown();
         h.shutdown();
         c.shutdown();
         keepalive.borrow_mut().take();
@@ -1122,7 +1266,7 @@ pub fn build(app: &gtk::Application, background: bool) {
         status.set_text(&e);
         status.add_css_class("error");
     }
-    if !initial.model_path.exists()
+    if (initial.asr_backend != AsrBackend::Gemini && !initial.model_path.exists())
         || (initial.asr_backend == AsrBackend::Qwen3
             && (!initial.model_path.join(".ready").is_file() || !crate::qwen::python().is_file()))
     {
@@ -1130,9 +1274,11 @@ pub fn build(app: &gtk::Application, background: bool) {
     }
     let displayed_phase = Cell::new(u8::MAX);
     glib::timeout_add_local(Duration::from_millis(33), move || {
+        let mut words = None;
         while let Ok(event) = receiver.try_recv() {
             match event {
                 Event::Recording(audio) => {
+                    words = None;
                     let mut v = visual.borrow_mut();
                     v.phase = engine::RECORDING;
                     v.audio = Some(audio);
@@ -1145,7 +1291,9 @@ pub fn build(app: &gtk::Application, background: bool) {
                     v.audio = None;
                     status.set_text("Konuşma metne çevriliyor…");
                 }
+                Event::Preview(id, text) => words = Some((id, text)),
                 Event::Done(text) => {
+                    words = None;
                     let mut v = visual.borrow_mut();
                     v.phase = engine::IDLE;
                     v.audio = None;
@@ -1154,6 +1302,7 @@ pub fn build(app: &gtk::Application, background: bool) {
                     status.remove_css_class("error");
                 }
                 Event::Error(error) => {
+                    words = None;
                     if controller.phase.load(Ordering::SeqCst) == engine::IDLE {
                         let mut v = visual.borrow_mut();
                         v.phase = engine::IDLE;
@@ -1193,21 +1342,21 @@ pub fn build(app: &gtk::Application, background: bool) {
             Config::save,
         ) {
             controller.configure(next.clone());
+            backend_label.set_text(backend_status(&next));
             *saved.borrow_mut() = next;
-            backend_label.set_text("Model henüz yüklenmedi");
         }
         let mut v = visual.borrow_mut();
         if let Some(audio) = &v.audio {
             let data = audio.lock().unwrap();
             let levels = data.levels.clone();
-            if data.finished && controller.phase.load(Ordering::SeqCst) == engine::RECORDING {
-                controller.stop();
-            }
             drop(data);
             v.levels = levels;
         }
-        if displayed_phase.get() != v.phase {
+        let phase_changed = displayed_phase.get() != v.phase;
+        if phase_changed {
+            trace!("ui.phase state={}", v.phase);
             displayed_phase.set(v.phase);
+            tray.set_phase(v.phase);
             let busy = v.phase != engine::IDLE;
             phase_label.set_text(match v.phase {
                 engine::RECORDING => "Kaydediliyor",
@@ -1225,13 +1374,15 @@ pub fn build(app: &gtk::Application, background: bool) {
             drawing.set_visible(busy);
             cancel.set_visible(busy);
             save.set_sensitive(!busy);
-            test.set_sensitive(v.phase != engine::PROCESSING);
+            test.set_sensitive(
+                v.phase != engine::PROCESSING || saved.borrow().asr_backend == AsrBackend::Gemini,
+            );
         }
         if v.phase != engine::IDLE {
             drawing.queue_draw();
         }
         tick.set(tick.get() + 1);
-        if v.phase != engine::IDLE || tick.get().is_multiple_of(30) {
+        if phase_changed || v.phase != engine::IDLE || tick.get().is_multiple_of(30) {
             let state = if !saved.borrow().overlay {
                 "hidden"
             } else {
@@ -1242,13 +1393,35 @@ pub fn build(app: &gtk::Application, background: bool) {
                 }
             };
             if let Some(bus) = &bus {
-                let _ = bus.emit_signal(
+                let sent = bus.emit_signal(
                     None,
                     OBJECT_PATH,
                     OVERLAY_IFACE,
                     "Update",
                     Some(&(state, v.levels.clone()).to_variant()),
                 );
+                // Never broadcast dictated words with the public level signal.
+                // Send a small rolling window only to the overlay's bus name.
+                if state != "hidden"
+                    && let Some((id, text)) = words
+                {
+                    let (offset, tail) = rolling_words(&text);
+                    if bus
+                        .emit_signal(
+                            Some(OVERLAY_IFACE),
+                            OBJECT_PATH,
+                            OVERLAY_IFACE,
+                            "Words",
+                            Some(&(id, offset, tail).to_variant()),
+                        )
+                        .is_err()
+                    {
+                        trace!("overlay.words_failed");
+                    }
+                }
+                if sent.is_err() && (phase_changed || tick.get().is_multiple_of(150)) {
+                    trace!("overlay.failed state={state}");
+                }
             }
         }
         glib::ControlFlow::Continue
@@ -1261,6 +1434,13 @@ pub fn build(app: &gtk::Application, background: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_receives_only_recent_words_and_no_nul_bytes() {
+        let (offset, tail) = rolling_words("ilk iki üç dört beş altı yedi sekiz so\0n");
+        assert_eq!(offset, 2);
+        assert_eq!(tail, ["üç", "dört", "beş", "altı", "yedi", "sekiz", "son"]);
+    }
 
     fn settle() {
         let deadline = Instant::now() + Duration::from_millis(350);
@@ -1316,12 +1496,13 @@ mod tests {
             ..Config::default()
         };
         let ui = settings_ui(app, &saved, false);
-        let manager = ModelManager::new_with(&ui, move |spec, cancel, sender| {
+        let manager = ModelManager::new_with(&ui, move |spec, cancel, sender, key| {
             let _ = sender.send(ModelDownloadEvent::Progress(models::Progress {
                 text: "İndiriliyor…".into(),
                 fraction: Some(0.5),
             }));
             match spec.id {
+                gemini::MODEL if key == "test-key" => Ok(spec.path()),
                 "small" => Ok(whisper.clone()),
                 "qwen3-asr-1.7b" => Ok(qwen.clone()),
                 "medium" => {
@@ -1416,6 +1597,31 @@ mod tests {
         ui.window.present();
         settle();
         capture(&ui, "qwen-selected");
+        ui.model_choice.set_selected(7);
+        assert!(manager.download_job.borrow().is_none());
+        assert!(ui.gemini_key.is_mapped());
+        assert!(ui.activate_gemini.is_sensitive());
+        assert_eq!(saved.asr_backend, AsrBackend::Qwen3);
+        ui.activate_gemini.emit_clicked();
+        wait_for_download(&saved);
+        assert!(ui.activate_gemini.is_sensitive());
+        assert!(ui.active_model.text().contains("Qwen3-ASR"));
+        ui.gemini_key.set_text("test-key");
+        ui.activate_gemini.emit_clicked();
+        assert!(ui.gemini_key.text().is_empty());
+        assert!(!ui.activate_gemini.is_sensitive());
+        wait_for_download(&saved);
+        saved = manager.poll(&saved, true, |_| Ok(())).unwrap();
+        assert_eq!(saved.asr_backend, AsrBackend::Gemini);
+        assert!(ui.active_model.text().contains("Gemini"));
+        assert!(!ui.gpu.is_sensitive());
+        settle();
+        capture(&ui, "gemini-selected");
+        ui.model_choice.set_selected(2);
+        wait_for_download(&saved);
+        saved = manager.poll(&saved, true, |_| Ok(())).unwrap();
+        assert_eq!(saved.asr_backend, AsrBackend::Whisper);
+        assert!(ui.gpu.is_sensitive());
         ui.window.destroy();
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1529,7 +1735,7 @@ mod tests {
         let entry = gtk::Entry::builder()
             .text("/custom/models/ggml-small.bin")
             .build();
-        let choice = model_selector(&entry);
+        let choice = model_selector(&entry, AsrBackend::Whisper);
         assert_eq!(choice.selected(), 2);
         assert_eq!(entry.text().as_str(), "/custom/models/ggml-small.bin");
 
@@ -1553,7 +1759,7 @@ mod tests {
         assert!(MODELS.get(choice.selected() as usize).is_none());
 
         let custom = gtk::Entry::builder().text("/custom/model.bin").build();
-        let custom_choice = model_selector(&custom);
+        let custom_choice = model_selector(&custom, AsrBackend::Whisper);
         assert_eq!(custom_choice.selected(), MODELS.len() as u32);
         assert_eq!(custom.text().as_str(), "/custom/model.bin");
         check_automatic_model_selection(&app);
