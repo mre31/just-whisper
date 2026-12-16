@@ -22,6 +22,16 @@ use std::{
 
 const CSS: &str = include_str!("style.css");
 const RETENTION_SECONDS: &[u64] = &[0, 60, 300, 600, 1800];
+const ASSISTANT_MODELS: &[(&str, &str)] = &[
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Hızlı)"),
+    ("gemini-4-neon", "Gemini 4 Neon"),
+    ("gemini-4-carbon", "Gemini 4 Carbon"),
+];
+const ASSISTANT_EFFORTS: &[(&str, &str)] = &[
+    ("low", "Düşük (Hızlı)"),
+    ("medium", "Orta"),
+    ("high", "Yüksek"),
+];
 
 fn rolling_words(text: &str) -> (u32, Vec<String>) {
     let words = text.split_whitespace();
@@ -138,7 +148,7 @@ const PAGES: &[(&str, &str, &str, &str)] = &[
         "dictation",
         "Dikte",
         "input-keyboard-symbolic",
-        "kısayol tuş altgr klavye yapıştırma çıktı",
+        "kısayol tuş altgr klavye yapıştırma çıktı asistan arama hydrogen neon terminal onay antigravity",
     ),
     (
         "model",
@@ -209,6 +219,10 @@ struct SettingsUi {
     paste: gtk::DropDown,
     configure_key: gtk::Button,
     hotkey_mode: gtk::DropDown,
+    assistant_enabled: gtk::Switch,
+    assistant_model: gtk::DropDown,
+    assistant_models: Vec<String>,
+    assistant_effort: gtk::DropDown,
     save: gtk::Button,
     pending: gtk::Label,
     test: gtk::Button,
@@ -347,6 +361,74 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         &paste,
     ));
     dictation.append(&output);
+
+    let assistant_card = card("Asistan modu");
+    let assistant_enabled = gtk::Switch::builder()
+        .active(initial.assistant_enabled)
+        .build();
+    assistant_card.append(&row(
+        "Çift basıp basılı tutarak sor",
+        "Kısayola çift basılı tutup soru sorun; tek kısa dokunuşla üstteki kartı kapatın.",
+        &assistant_enabled,
+    ));
+    let mut assistant_models: Vec<String> = ASSISTANT_MODELS
+        .iter()
+        .map(|(slug, _)| (*slug).to_owned())
+        .collect();
+    let mut assistant_labels: Vec<String> = ASSISTANT_MODELS
+        .iter()
+        .map(|(_, title)| (*title).to_owned())
+        .collect();
+    if !initial.assistant_model.trim().is_empty()
+        && !assistant_models
+            .iter()
+            .any(|m| m == &initial.assistant_model)
+    {
+        assistant_models.push(initial.assistant_model.clone());
+        assistant_labels.push(initial.assistant_model.clone());
+    }
+    let assistant_label_refs: Vec<&str> = assistant_labels.iter().map(String::as_str).collect();
+    let assistant_model = gtk::DropDown::from_strings(&assistant_label_refs);
+    assistant_model.set_selected(
+        assistant_models
+            .iter()
+            .position(|m| m == &initial.assistant_model)
+            .unwrap_or(0) as u32,
+    );
+    assistant_model.set_sensitive(initial.assistant_enabled);
+    assistant_card.append(&row(
+        "Asistan modeli",
+        "Hızlı yanıt ve web araması için varsayılan Hydrogen önerilir.",
+        &assistant_model,
+    ));
+    let effort_labels: Vec<&str> = ASSISTANT_EFFORTS.iter().map(|(_, title)| *title).collect();
+    let assistant_effort = gtk::DropDown::from_strings(&effort_labels);
+    assistant_effort.set_selected(
+        ASSISTANT_EFFORTS
+            .iter()
+            .position(|(slug, _)| *slug == initial.assistant_effort)
+            .unwrap_or(0) as u32,
+    );
+    assistant_effort.set_sensitive(initial.assistant_enabled);
+    assistant_card.append(&row(
+        "Düşünme düzeyi",
+        "Düşük düzey en hızlı yanıtı verir.",
+        &assistant_effort,
+    ));
+    let model_ctl = assistant_model.clone();
+    let effort_ctl = assistant_effort.clone();
+    assistant_enabled.connect_active_notify(move |toggle| {
+        let active = toggle.is_active();
+        model_ctl.set_sensitive(active);
+        effort_ctl.set_sensitive(active);
+    });
+    dictation.append(&assistant_card);
+    let assistant_note = label(
+        "İlk kullanım için terminalde agy login çalıştırın. Her sohbet yalnızca web aramasıyla başlar. “Onaylıyorum” dediğinizde Neon Orchestrator o sohbet boyunca terminal ve dosya erişimi dahil tüm AGY araçlarını kullanabilir. Kartı kapatınca izin sona erer.",
+        "info-note",
+    );
+    assistant_note.set_wrap(true);
+    dictation.append(&assistant_note);
 
     let model = page(&stack, "model", "Konuşma modeli");
     let model_card = card("Konuşma modeli");
@@ -686,11 +768,25 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
     main.append(&footer);
 
     // Keep edits in the same widgets when switching pages. Save applies all pages.
-    for choice in [&language, &paste, &hotkey_mode, &retention] {
+    for choice in [
+        &language,
+        &paste,
+        &hotkey_mode,
+        &retention,
+        &assistant_model,
+        &assistant_effort,
+    ] {
         let dirty = pending.clone();
         choice.connect_selected_notify(move |_| dirty.set_text("Kaydedilmemiş değişiklikler"));
     }
-    for toggle in [&startup, &lazy, &noise_reduction, &gpu, &overlay] {
+    for toggle in [
+        &startup,
+        &lazy,
+        &noise_reduction,
+        &gpu,
+        &overlay,
+        &assistant_enabled,
+    ] {
         let dirty = pending.clone();
         toggle.connect_active_notify(move |_| dirty.set_text("Kaydedilmemiş değişiklikler"));
     }
@@ -732,6 +828,10 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         paste,
         configure_key,
         hotkey_mode,
+        assistant_enabled,
+        assistant_model,
+        assistant_models,
+        assistant_effort,
         save,
         pending,
         test,
@@ -1019,6 +1119,7 @@ impl ModelManager {
 #[derive(Default)]
 struct Visual {
     phase: u8,
+    assistant_mode: bool,
     levels: Vec<f64>,
     audio: Option<Arc<Mutex<AudioBuffer>>>,
 }
@@ -1140,6 +1241,10 @@ pub fn build(app: &gtk::Application, background: bool) {
         paste,
         configure_key,
         hotkey_mode,
+        assistant_enabled,
+        assistant_model,
+        assistant_models,
+        assistant_effort,
         save,
         pending,
         test,
@@ -1207,6 +1312,15 @@ pub fn build(app: &gtk::Application, background: bool) {
             } else {
                 HotkeyMode::Portal
             },
+            assistant_enabled: assistant_enabled.is_active(),
+            assistant_model: assistant_models
+                .get(assistant_model.selected() as usize)
+                .cloned()
+                .unwrap_or_else(|| config::DEFAULT_ASSISTANT_MODEL.into()),
+            assistant_effort: ASSISTANT_EFFORTS
+                .get(assistant_effort.selected() as usize)
+                .map(|(slug, _)| (*slug).to_owned())
+                .unwrap_or_else(|| config::DEFAULT_ASSISTANT_EFFORT.into()),
         };
         match config.validate().and_then(|_| config.save()) {
             Ok(()) => {
@@ -1243,23 +1357,50 @@ pub fn build(app: &gtk::Application, background: bool) {
         window.set_visible(false);
         glib::Propagation::Stop
     });
+    let bus = app.dbus_connection();
+    let assistant_signals = Rc::new(RefCell::new(bus.as_ref().map(|bus| {
+        let assistant_controller = controller.clone();
+        bus.subscribe_to_signal(
+            Some(OVERLAY_IFACE),
+            Some(OVERLAY_IFACE),
+            None,
+            Some(OBJECT_PATH),
+            None,
+            gtk::gio::DBusSignalFlags::NONE,
+            move |signal| match signal.signal_name {
+                "AssistantDismissed" => assistant_controller.dismiss_assistant(),
+                "AssistantRevoke" => {
+                    if let Some((id,)) = signal.parameters.get::<(u64,)>() {
+                        assistant_controller.revoke_assistant(id);
+                    }
+                }
+                "AssistantDecision" => {
+                    if let Some((id, approve)) = signal.parameters.get::<(u64, bool)>() {
+                        assistant_controller.decide_assistant(id, approve);
+                    }
+                }
+                _ => {}
+            },
+        )
+    })));
     let c = controller.clone();
     let keepalive = hold.clone();
     let h = hotkey.clone();
     let job = model_manager.download_job.clone();
     let tray_shutdown = tray.clone();
+
     app.connect_shutdown(move |_| {
         if let Some(job) = job.borrow().as_ref() {
             job.cancel.store(true, Ordering::SeqCst);
         }
         trace!("app.shutdown");
+        assistant_signals.borrow_mut().take();
         tray_shutdown.shutdown();
         h.shutdown();
         c.shutdown();
         keepalive.borrow_mut().take();
     });
 
-    let bus = app.dbus_connection();
     let tick = Cell::new(0u64);
     let error = config_error;
     if let Some(e) = error {
@@ -1275,12 +1416,14 @@ pub fn build(app: &gtk::Application, background: bool) {
     let displayed_phase = Cell::new(u8::MAX);
     glib::timeout_add_local(Duration::from_millis(33), move || {
         let mut words = None;
+        let mut latest_card = None;
         while let Ok(event) = receiver.try_recv() {
             match event {
                 Event::Recording(audio) => {
                     words = None;
                     let mut v = visual.borrow_mut();
                     v.phase = engine::RECORDING;
+                    v.assistant_mode = false;
                     v.audio = Some(audio);
                     status.set_text("Kaydediliyor…");
                     status.remove_css_class("error");
@@ -1288,24 +1431,66 @@ pub fn build(app: &gtk::Application, background: bool) {
                 Event::Processing => {
                     let mut v = visual.borrow_mut();
                     v.phase = engine::PROCESSING;
+                    v.assistant_mode = false;
                     v.audio = None;
                     status.set_text("Konuşma metne çevriliyor…");
+                }
+                Event::AssistantRecording { audio, follow_up } => {
+                    words = None;
+                    let mut v = visual.borrow_mut();
+                    v.phase = engine::RECORDING;
+                    v.assistant_mode = true;
+                    v.audio = Some(audio);
+                    status.set_text(if follow_up {
+                        "Takip sorusu dinleniyor…"
+                    } else {
+                        "Asistan dinliyor…"
+                    });
+                    status.remove_css_class("error");
+                }
+                Event::AssistantTranscribing => {
+                    let mut v = visual.borrow_mut();
+                    v.phase = engine::PROCESSING;
+                    v.assistant_mode = true;
+                    v.audio = None;
+                    status.set_text("Soru çözümleniyor…");
+                }
+                Event::AssistantCard(card) => {
+                    if let Some(err) = &card.error {
+                        status.set_text(err);
+                        status.add_css_class("error");
+                    } else if card.visible
+                        && card.phase == "ready"
+                        && let Some(last) = card.turns.last()
+                    {
+                        if card.approval_id.is_some() {
+                            status.set_text(&format!("{} — Bu sohbet için tüm araçlar açılsın mı? “Onaylıyorum” veya “Reddet” deyin.", last.answer));
+                        } else {
+                            status.set_text(&last.answer);
+                        }
+                        status.remove_css_class("error");
+                    }
+                    latest_card = Some(card);
                 }
                 Event::Preview(id, text) => words = Some((id, text)),
                 Event::Done(text) => {
                     words = None;
                     let mut v = visual.borrow_mut();
                     v.phase = engine::IDLE;
+                    v.assistant_mode = false;
                     v.audio = None;
                     v.levels.clear();
-                    status.set_text(&text);
-                    status.remove_css_class("error");
+                    if !text.is_empty() {
+                        status.set_text(&text);
+                        status.remove_css_class("error");
+                    }
                 }
                 Event::Error(error) => {
                     words = None;
                     if controller.phase.load(Ordering::SeqCst) == engine::IDLE {
                         let mut v = visual.borrow_mut();
                         v.phase = engine::IDLE;
+                        v.assistant_mode = false;
                         v.audio = None;
                         v.levels.clear();
                     }
@@ -1334,6 +1519,22 @@ pub fn build(app: &gtk::Application, background: bool) {
                 }
                 Event::Backend(text) => backend_label.set_text(&text),
             }
+        }
+        if let Some(card) = latest_card
+            && saved.borrow().overlay
+            && let Some(bus) = &bus
+            && let Ok(payload) = serde_json::to_string(&card)
+            && bus
+                .emit_signal(
+                    Some(OVERLAY_IFACE),
+                    OBJECT_PATH,
+                    OVERLAY_IFACE,
+                    "AssistantCard",
+                    Some(&(payload,).to_variant()),
+                )
+                .is_err()
+        {
+            trace!("overlay.assistant_card_failed");
         }
         let current = saved.borrow().clone();
         if let Some(next) = model_manager.poll(
@@ -1386,9 +1587,11 @@ pub fn build(app: &gtk::Application, background: bool) {
             let state = if !saved.borrow().overlay {
                 "hidden"
             } else {
-                match v.phase {
-                    engine::RECORDING => "recording",
-                    engine::PROCESSING => "processing",
+                match (v.phase, v.assistant_mode) {
+                    (engine::RECORDING, true) => "assistant-recording",
+                    (engine::PROCESSING, true) => "assistant-processing",
+                    (engine::RECORDING, false) => "recording",
+                    (engine::PROCESSING, false) => "processing",
                     _ => "hidden",
                 }
             };

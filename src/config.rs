@@ -20,6 +20,9 @@ pub enum AsrBackend {
     Gemini,
 }
 
+pub const DEFAULT_ASSISTANT_MODEL: &str = "gemini-4-hydrogen";
+pub const DEFAULT_ASSISTANT_EFFORT: &str = "low";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -34,6 +37,9 @@ pub struct Config {
     pub noise_reduction: bool,
     pub system_volume_percent: u8,
     pub hotkey_mode: HotkeyMode,
+    pub assistant_enabled: bool,
+    pub assistant_model: String,
+    pub assistant_effort: String,
 }
 
 impl Default for Config {
@@ -50,6 +56,9 @@ impl Default for Config {
             noise_reduction: true,
             system_volume_percent: 100,
             hotkey_mode: HotkeyMode::Portal,
+            assistant_enabled: true,
+            assistant_model: DEFAULT_ASSISTANT_MODEL.into(),
+            assistant_effort: DEFAULT_ASSISTANT_EFFORT.into(),
         }
     }
 }
@@ -115,6 +124,12 @@ impl Config {
         }
         if self.system_volume_percent > 100 {
             bail!("Sistem sesi yüzdesi 0 ile 100 arasında olmalı");
+        }
+        if self.assistant_enabled && self.assistant_model.trim().is_empty() {
+            bail!("Asistan modeli boş olamaz");
+        }
+        if !["low", "medium", "high"].contains(&self.assistant_effort.as_str()) {
+            bail!("Geçersiz asistan düşünme düzeyi");
         }
         Ok(())
     }

@@ -25,9 +25,7 @@ while IFS= read -r LINE; do
     if [[ "$LINE" == Exec=* ]]; then printf 'Exec="%s"\n' "$EXEC_PATH";
     else printf '%s\n' "$LINE"; fi
 done < data/io.github.justwhisper.App.desktop > "$DESKTOP"
-EXTENSION="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/just-whisper@local"
-mkdir -p "$EXTENSION"
-install -m644 gnome-extension/{extension.js,animation.js,metadata.json} "$EXTENSION/"
+bash scripts/reload-extension.sh --install
 if command -v update-desktop-database >/dev/null; then
     update-desktop-database "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 fi

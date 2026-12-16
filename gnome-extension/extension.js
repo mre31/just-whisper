@@ -1,105 +1,89 @@
-import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {Animation, WIDTH, HEIGHT} from './animation.js';
 
-const APP = 'io.github.justwhisper.App';
-const PATH = '/io/github/justwhisper/App';
-const IFACE = 'io.github.justwhisper.Overlay';
-const now = () => GLib.get_monotonic_time() / 1e6;
+const BUS = 'io.github.justwhisper.Overlay';
+const RELOAD_XML = `<node>
+    <interface name="${BUS}">
+        <method name="Reload">
+            <arg type="s" name="revision" direction="in"/>
+        </method>
+    </interface>
+</node>`;
 
-export default class JustWhisperOverlay extends Extension {
-    enable() {
-        this._animation = new Animation();
-        this._area = new St.DrawingArea({
-            reactive: false, can_focus: false, visible: false,
-        });
-        this._area.connect('repaint', () => this._paint());
-        // A non-reactive actor needs no input region or keyboard grab.
-        Main.uiGroup.add_child(this._area);
-        Main.layoutManager.connectObject('monitors-changed', () => this._position(), this._area);
-        Main.layoutManager.panelBox.connectObject('notify::height', () => this._position(), this._area);
-        this._timeline = new Clutter.Timeline({
-            actor: this._area, duration: 1000, repeat_count: -1,
-        });
-        this._timeline.connect('new-frame', () => this._tick());
-
-        this._owner = Gio.bus_own_name_on_connection(Gio.DBus.session, IFACE,
+// GNOME caches this entry point for the session. Each runtime has a distinct
+// directory so GJS also resolves its relative imports to fresh module URIs.
+export default class JustWhisper extends Extension {
+    async enable() {
+        const revision = GLib.file_read_link(this.dir.get_child('current').get_path());
+        await this._activate(revision);
+        this._service = Gio.DBusExportedObject.wrapJSObject(RELOAD_XML, this);
+        this._service.export(Gio.DBus.session, '/io/github/justwhisper/Overlay');
+        this._owner = Gio.bus_own_name_on_connection(Gio.DBus.session, BUS,
             Gio.BusNameOwnerFlags.NONE, null, null);
-        this._words = Gio.DBus.session.signal_subscribe(
-            APP, IFACE, 'Words', PATH, null, Gio.DBusSignalFlags.NONE,
-            (_bus, _sender, _path, _iface, _signal, params) =>
-                this._animation.words(...params.deep_unpack()));
-        this._subscription = Gio.DBus.session.signal_subscribe(
-            APP, IFACE, 'Update', PATH, null, Gio.DBusSignalFlags.NONE,
-            (_connection, _sender, _path, _interface, _signal, parameters) => {
-                const [state, levels] = parameters.deep_unpack();
-                if (!['hidden', 'recording', 'processing'].includes(state))
-                    return;
-                this._lastUpdate = now();
-                this._animation.update(state, levels);
-                if (state !== 'hidden' && !this._area.visible) {
-                    this._position();
-                    this._start = this._previous = this._lastUpdate;
-                    this._area.show();
-                    this._timeline.start();
-                }
-            });
-        this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, APP,
-            Gio.BusNameWatcherFlags.NONE, () => {}, () => this._animation.update('hidden'));
     }
 
-    _position() {
-        const monitor = Main.layoutManager.primaryMonitor;
-        if (!monitor)
-            return;
-        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
-        const clock = Main.panel.statusArea.dateMenu?.label_actor;
-        const center = clock?.mapped
-            ? clock.get_transformed_position()[0] + clock.get_transformed_size()[0] / 2
-            : monitor.x + monitor.width / 2;
-        const panel = Main.layoutManager.panelBox;
-        const bottom = panel.visible ? panel.y + panel.height : monitor.y;
-        this._area.set_size(WIDTH * scale, HEIGHT * scale);
-        this._area.set_position(Math.round(center - WIDTH * scale / 2), Math.ceil(bottom));
-    }
-
-    _tick() {
-        const time = now();
-        if (time - this._lastUpdate > 3)
-            this._animation.update('hidden');
-        this._animation.advance(Math.min(0.05, time - this._previous));
-        this._previous = time;
-        if (this._animation.state === 'hidden' && this._animation.progress === 0) {
-            this._timeline.stop();
-            this._area.hide();
-            return;
-        }
-        this._area.queue_repaint();
-    }
-
-    _paint() {
-        const cr = this._area.get_context();
+    async ReloadAsync([revision], invocation) {
         try {
-            const [width, height] = this._area.get_surface_size();
-            cr.scale(width / WIDTH, height / HEIGHT);
-            this._animation.draw(cr, this._previous - this._start);
-        } finally {
-            cr.$dispose();
+            await this._activate(revision);
+            invocation.return_value(null);
+        } catch (error) {
+            invocation.return_dbus_error(`${BUS}.ReloadFailed`, String(error));
         }
+    }
+
+    async _activate(revision) {
+        if (!/^runtime-[a-f0-9]{64}$/.test(revision))
+            throw new Error('Invalid Just Whisper revision');
+        if (this._pending)
+            throw new Error('Reload already in progress');
+        if (revision === this._active?.revision)
+            return;
+
+        const dir = this.dir.get_child(revision);
+        this._pending = dir;
+        try {
+            const {default: Overlay} = await import(dir.get_child('overlay.js').get_uri());
+            if (this._pending !== dir)
+                throw new Error('Extension disabled during reload');
+
+            const theme = St.ThemeContext.get_for_stage(global.stage).get_theme();
+            const css = dir.get_child('stylesheet.css');
+            const overlay = new Overlay();
+            theme.load_stylesheet(css);
+            try {
+                // Keep the old actors and subscriptions intact until the new
+                // ones are ready. No event loop turn occurs during the swap.
+                overlay.enable(this._active?.overlay.cardState);
+            } catch (error) {
+                theme.unload_stylesheet(css);
+                overlay.disable();
+                throw error;
+            }
+            this._deactivate();
+            this._active = {revision, overlay, css};
+        } finally {
+            if (this._pending === dir)
+                this._pending = null;
+        }
+    }
+
+    _deactivate() {
+        if (!this._active)
+            return;
+        this._active.overlay.disable();
+        St.ThemeContext.get_for_stage(global.stage).get_theme().unload_stylesheet(this._active.css);
+        this._active = null;
     }
 
     disable() {
-        Gio.DBus.session.signal_unsubscribe(this._words);
-        Gio.bus_unown_name(this._owner);
-        Gio.DBus.session.signal_unsubscribe(this._subscription);
-        Gio.bus_unwatch_name(this._watch);
-        this._timeline.stop();
-        this._timeline = null;
-        this._area.destroy();
-        this._area = this._animation = null;
+        this._pending = null;
+        this._service?.unexport();
+        this._service = null;
+        if (this._owner)
+            Gio.bus_unown_name(this._owner);
+        this._owner = 0;
+        this._deactivate();
     }
 }

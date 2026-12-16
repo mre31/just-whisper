@@ -270,6 +270,7 @@ export class Animation {
     progress = 0;
     returning = 0;
     state = 'hidden';
+    assistant = false;
     wide = 1;
     levels = Array(BARS).fill(0);
     targets = Array(BARS).fill(0);
@@ -280,15 +281,64 @@ export class Animation {
             this.carousel.set(id, offset, words);
     }
 
+    _pillShape() {
+        const p = this.progress;
+        if (p <= PINCH)
+            return null;
+        const row = smooth(0, 1, this.carousel.opacity) * smooth(0.75, 1, p);
+        const shape = liquid(p, Math.max(row, smooth(0, 1, this.wide)));
+        if (row) {
+            shape.half += 26 * row;
+            shape.rim += 15 * row;
+            shape.cy += 11 * row;
+            shape.bottom += 22 * row;
+            shape.base += 22 * row;
+        }
+        return {shape, row};
+    }
+
+    pillMetrics() {
+        const current = this._pillShape();
+        if (!current)
+            return null;
+        const {shape} = current;
+        const top = Math.min(shape.top, shape.crest);
+        const bottom = Math.max(shape.bottom, shape.base);
+        return {
+            width: Math.max(48, shape.half * 2),
+            height: Math.max(44, bottom - top),
+            top,
+        };
+    }
+
+    handoffToCard() {
+        const metrics = this.pillMetrics();
+        this.progress = 0;
+        this.returning = 0;
+        this.state = 'hidden';
+        this.carousel = new Carousel();
+        return metrics;
+    }
+
     update(state, levels = []) {
-        if (this.progress === 0 && state !== 'hidden') {
-            this.wide = state === 'processing' ? 0 : 1;
+        let normalized = state;
+        if (state === 'assistant-recording') {
+            normalized = 'recording';
+            this.assistant = true;
+        } else if (state === 'assistant-processing') {
+            normalized = 'processing';
+            this.assistant = true;
+        } else if (state === 'recording' || state === 'processing') {
+            this.assistant = false;
+        }
+        if (this.progress === 0 && normalized !== 'hidden') {
+            this.wide = normalized === 'processing' ? 0 : 1;
             this.levels.fill(0);
         }
-        if (state === 'recording' && this.state !== 'recording')
+        if (normalized === 'recording' && this.state !== 'recording')
             this.carousel = new Carousel();
-        this.state = state;
-        if (state === 'recording')
+        this.state = normalized;
+        if (normalized === 'recording')
             this.targets = this.targets.map((_, i) => clamp(Number(levels[i]) || 0));
     }
 
@@ -364,6 +414,7 @@ export class Animation {
         cr.scale(0.65 + 0.35 * visible, 0.65 + 0.35 * visible);
         cr.setLineWidth(2.5);
         cr.setLineCap(Cairo.LineCap.ROUND);
+        const [r, g, b] = this.assistant ? [0.60, 0.78, 1.0] : [1, 1, 1];
         const wave = smooth(0.28, 0.92, this.wide);
         if (wave > 0) {
             const spacing = Math.min(1, (half - 17) / 60);
@@ -371,7 +422,7 @@ export class Animation {
                 const reveal = smooth(0.61, 0.78, this.progress - Math.abs(i - 10) * 0.01);
                 const height = (3 + this.levels[i] * 25) * wave * reveal;
                 const x = (i - 10) * 6 * spacing;
-                cr.setSourceRGBA(1, 1, 1, reveal * wave * visible);
+                cr.setSourceRGBA(r, g, b, reveal * wave * visible);
                 cr.moveTo(x, -height / 2);
                 cr.lineTo(x, height / 2);
                 cr.stroke();
@@ -380,7 +431,7 @@ export class Animation {
         const spin = (1 - smooth(0.12, 0.52, this.wide)) * smooth(0.59, 0.78, this.progress);
         if (spin > 0) {
             const angle = seconds * 4;
-            cr.setSourceRGBA(1, 1, 1, spin * visible);
+            cr.setSourceRGBA(r, g, b, spin * visible);
             cr.arc(0, 0, 9, angle, angle + 4.3 * spin);
             cr.stroke();
         }

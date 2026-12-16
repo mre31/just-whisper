@@ -1,5 +1,6 @@
 #[macro_use]
 mod diagnostics;
+mod assistant;
 mod audio;
 mod autostart;
 mod config;

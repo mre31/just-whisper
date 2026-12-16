@@ -57,6 +57,21 @@ sudo usermod -aG input "$USER"
 
 Ardından oturumu kapatıp açın. `input` grubu klavye aygıtlarına genel okuma erişimi verir. Uygulama tuşlarla yazılan metni kaydetmez; yalnızca basılı tuş durumlarını konuşma tuşu için takip eder. GNOME ekran kilitliyken kayıt başlatılmaz ve mevcut kayıt/işlem iptal edilir. Kilit durumu okunamazsa AltGr devre dışı kalır. Klavye çıkarıldığında basılı tuş durumu temizlenir; yeni takılan klavyeler otomatik algılanır. Masaüstü kısayoluna geri dönmek için aynı alandan "Masaüstü kısayolu" seçip kaydedin.
 
+## Sesli asistan ve işlem onayı
+
+Antigravity CLI (`agy`) kurulu olmalı. İlk kullanımda terminalde `agy login` çalıştırın. Dikte → Asistan modu açıkken konuşma tuşuna kısa basın, ikinci basışta tuşu basılı tutup konuşun. Kart açıkken aynı hareketle sohbete devam edebilirsiniz.
+
+Her sohbet, ayarlardaki modelle başlar. Bu [özel ajanın](https://antigravity.google/docs/subagents/?app=cli) tek aracı `search_web`. Bilgi soruları ve “Nasıl yaparım?” soruları burada yanıtlanır. Bilgisayarınızda bir işlem istediğinizde asistan önce planı gösterir.
+
+- **Onay vermek için** kartın altındaki “Onaylıyorum” düğmesine tıklayın veya “Onaylıyorum” deyin. “Reddet” düğmesi, “Reddet” veya “Hayır” demek bekleyen işlemi iptal eder. Başka bir soru da önceki onay isteğini geçersiz kılar.
+- **İlk istekte onay vermek için** “Onaylıyorum, masaüstünde Notlar klasörü oluştur” gibi açık bir onay cümlesi kullanın. Onay ifadesi ayrı bir cümle ya da virgülle ayrılmış bir bölüm olarak algılanmazsa asistan tekrar sorabilir.
+- **İzni geri almak için** imleci kartın üzerine getirip sağ üstte beliren anahtar simgesine tıklayın ya da “Yetkileri geri alıyorum” veya “Normal sohbete dön” deyin. Neon durur ve önceki konuşmanızla normal sohbete (varsayılan Hydrogen) dönersiniz. Bir sonraki işlem için yeniden onay gerekir. Tamamlanmış değişiklikler geri alınmaz.
+- **Sohbeti kapatmak için** tek kısa basın, sağ tıklayın veya × düğmesini kullanın. Yeni sohbet önceki izin ve bağlamı devralmaz.
+
+İşlem sırasında Neon her adımı “Dosyanın içeriğini doğruluyorum.” gibi kısa bir cümleyle anlatır. Bu cümleler son yanıta ve kopyalanan metne eklenmez. Neon bir adım için açıklama göndermezse kartta işlem türü ve varsa gösterilebilen ayrıntılar görünür.
+
+Kartın çevresinde **ince kırmızı çerçeve** görünürken aynı sohbetin sonraki işlemleri için yeniden onay sorulmaz. Her işlemde ayrı bir Orchestrator (Neon) oturumu (`gemini-pro-orchestrator-neon`) açılır. Bu oturum, terminal ve dosya erişimi dahil AGY’nin tüm varsayılan araçlarını kullanabilir. Komutlar kullanıcı hesabınızın yetkileriyle çalışır. [AGY izin kuralları](https://antigravity.google/docs/permissions/?tab=cli) geçerliliğini korur. İlk ajan, isteğinizi ve bağlamı Neon’a iletir ve sonucu sonraki sorularda kullanır. İzin yalnızca bellekte tutulur. Asistanı kapatmak, modelini veya düşünme düzeyini değiştirmek de sohbeti sonlandırır.
+
 ## GNOME kurulumu
 
 ```sh
@@ -68,6 +83,20 @@ Kurulum derlenmiş uygulamayı `~/.local/bin/just-whisper`, masaüstü girişini
 ```sh
 gnome-extensions enable just-whisper@local
 ```
+
+### Eklentiyi oturumu kapatmadan yenileme
+
+İlk kurulumdan sonra GNOME eski eklentiyi bellekte tutuyorsa oturumu bir kez kapatıp açın. Bundan sonra `gnome-extension/` içindeki `overlay.js`, `animation.js`, `card.js` veya `stylesheet.css` dosyalarını değiştirdiğinizde proje dizininde şu komutu çalıştırın.
+
+```sh
+bash scripts/reload-extension.sh
+```
+
+Komut Rust uygulamasını yeniden derlemeden göstergeyi günceller. Açık konuşma son sorudan devam eder. Yeni sürüm yüklenirken veya başlatılırken hata oluşursa önceki sürüm çalışmaya devam eder. Başarılı sürüm bir sonraki oturumda da kullanılır.
+
+GNOME'un oturum boyunca bellekte tuttuğu yükleyiciyi (`extension.js`) veya `metadata.json` dosyasını değiştirdiğinizde `bash scripts/reload-extension.sh --install` çalıştırıp oturumu yeniden açın.
+
+### Yapıştırma servisi
 
 Uygulama her açılışta `systemctl --user start ydotoold.service` ile yapıştırma servisini başlatır. Sistem açılışında arka planda başlatıldığında da bu işlem yapılır. Servis zaten çalışıyorsa yeniden başlatılmaz. İşlem ayrı bir iş parçacığında yürür; arayüz açılmasını bekletmez. Başlatma hatası arayüzde gösterilir.
 
@@ -185,6 +214,13 @@ GJS ve GTK 3 kuruluysa göstergeyi mikrofona veya masaüstü oturumuna ihtiyaç 
 gjs -m scripts/test-overlay.js
 # XWayland oturumunda yüksek ölçekli kapsülü de denetlemek için
 GDK_SCALE=2 gjs -m scripts/test-overlay.js --hidpi
+```
+
+GNOME Shell kuruluysa aşağıdaki testler ayrı bir D-Bus oturumunda sanal ekran açarak takip sorularında kaydırmayı, sürüm değişimini ve hatalı yüklemelerden sonra eski sürümün korunmasını denetler.
+
+```sh
+bash scripts/test-card-scroll.sh
+bash scripts/test-extension-reload.sh
 ```
 
 GTK oturumunda sayfa geçişlerini, Türkçe aramayı, model seçimini ve küçük pencerede indirme kontrollerini doğrulamak için:
