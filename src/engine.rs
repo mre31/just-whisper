@@ -309,6 +309,11 @@ pub fn spawn(config: Config, events: Sender<Event>) -> Controller {
     )
 }
 
+struct PasteJob {
+    worker: JoinHandle<Event>,
+    cancelled: bool,
+}
+
 fn spawn_with(
     mut config: Config,
     events: Sender<Event>,
@@ -334,7 +339,7 @@ fn spawn_with(
         let mut next_id = 0;
         let mut last_audio = (0, Instant::now());
         let mut pending = VecDeque::<Pending>::new();
-        let mut pasting: Option<JoinHandle<Event>> = None;
+        let mut pasting: Option<PasteJob> = None;
         let volume = system_volume::worker(events.clone());
         let mut live_abort = Arc::new(AtomicBool::new(false));
         let mut resident = Resident::<Model>::default();
@@ -398,6 +403,24 @@ fn spawn_with(
                     }
                 }
             }
+            // Reap finished paste workers without blocking the command loop.
+            // Canceled workers are retained until exit so two clipboard writes
+            // can never overlap, while their stale outcomes are discarded.
+            if pasting.as_ref().is_some_and(|job| job.worker.is_finished()) {
+                let job = pasting.take().unwrap();
+                let outcome = job
+                    .worker
+                    .join()
+                    .unwrap_or_else(|_| Event::Error("Yapıştırma işlemi durdu".into()));
+                if !job.cancelled {
+                    if capture.is_none() && pending.is_empty() {
+                        phase.store(IDLE, Ordering::SeqCst);
+                        let _ = events.send(outcome);
+                    } else if let Event::Error(_) = outcome {
+                        let _ = events.send(outcome);
+                    }
+                }
+            }
             if resident.expire(
                 &config,
                 Instant::now(),
@@ -433,18 +456,6 @@ fn spawn_with(
                     } else {
                         // Only the head can paste. Never wait for a server, clipboard
                         // owner or key injector on the microphone command loop.
-                        if pasting.as_ref().is_some_and(JoinHandle::is_finished) {
-                            let outcome =
-                                pasting.take().unwrap().join().unwrap_or_else(|_| {
-                                    Event::Error("Yapıştırma işlemi durdu".into())
-                                });
-                            if pending.is_empty() {
-                                phase.store(IDLE, Ordering::SeqCst);
-                                let _ = events.send(outcome);
-                            } else if let Event::Error(_) = outcome {
-                                let _ = events.send(outcome);
-                            }
-                        }
                         // Only the latest take owns the preview. Pasting still
                         // follows recording order, independently of UI updates.
                         if let Some(last) = pending.back()
@@ -463,20 +474,23 @@ fn spawn_with(
                             let insert = deliver.clone();
                             let shortcut = config.paste_shortcut.clone();
                             let cancel = live_abort.clone();
-                            pasting = Some(thread::spawn(move || {
-                                diagnostics::set_take(id);
-                                trace!(
-                                    "queue.head elapsed_ms={} ready={}",
-                                    at.elapsed().as_millis(),
-                                    worker.is_finished()
-                                );
-                                let result = if worker.is_finished() {
-                                    gemini::join(worker)
-                                } else {
-                                    progress.result()
-                                };
-                                insert(result, &shortcut, &cancel)
-                            }));
+                            pasting = Some(PasteJob {
+                                worker: thread::spawn(move || {
+                                    diagnostics::set_take(id);
+                                    trace!(
+                                        "queue.head elapsed_ms={} ready={}",
+                                        at.elapsed().as_millis(),
+                                        worker.is_finished()
+                                    );
+                                    let result = if worker.is_finished() {
+                                        gemini::join(worker)
+                                    } else {
+                                        progress.result()
+                                    };
+                                    insert(result, &shortcut, &cancel)
+                                }),
+                                cancelled: false,
+                            });
                         }
                         continue;
                     }
@@ -554,8 +568,9 @@ fn spawn_with(
                         }
                         Err(e) => {
                             trace!("capture.failed");
+                            let active_paste = pasting.as_ref().is_some_and(|job| !job.cancelled);
                             phase.store(
-                                if pending.is_empty() && pasting.is_none() {
+                                if pending.is_empty() && !active_paste {
                                     IDLE
                                 } else {
                                     PROCESSING
@@ -591,8 +606,13 @@ fn spawn_with(
                         "capture.cancel active={was_recording} pending={}",
                         pending.len()
                     );
-                    if was_recording || !pending.is_empty() || pasting.is_some() {
-                        pasting = None;
+                    let active_paste = pasting.as_ref().is_some_and(|job| !job.cancelled);
+                    if let Some(job) = &mut pasting {
+                        // Keep the canceled worker tracked until it exits so a
+                        // subsequent paste cannot race with its in-flight wl-copy.
+                        job.cancelled = true;
+                    }
+                    if was_recording || !pending.is_empty() || active_paste {
                         pending.clear();
                         phase.store(IDLE, Ordering::SeqCst);
                     }
@@ -666,6 +686,9 @@ fn spawn_with(
                             abort.clone(),
                         )
                     })();
+                    if let Some(job) = pasting.take() {
+                        let _ = job.worker.join();
+                    }
                     let outcome = deliver(result, &config.paste_shortcut, &abort);
                     if config.asr_backend == AsrBackend::Qwen3
                         && (abort.load(Ordering::SeqCst) || matches!(outcome, Event::Error(_)))
@@ -886,6 +909,101 @@ mod tests {
         second.send(Ok("ikinci".into())).unwrap();
         assert_eq!(pasted.recv_timeout(limit).unwrap(), "ilk");
         assert_eq!(pasted.recv_timeout(limit).unwrap(), "ikinci");
+        controller.shutdown();
+    }
+
+    #[test]
+    fn canceled_paste_worker_stays_serialized_without_blocking_capture() {
+        let (events, receiver) = mpsc::channel();
+        let (sessions, replies) = mpsc::channel();
+        let (started, copying) = mpsc::channel();
+        let (paste, pasted) = mpsc::channel();
+        let in_flight = Arc::new(AtomicU8::new(0));
+        let concurrent = in_flight.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let gate = barrier.clone();
+        let controller = spawn_with(
+            Config {
+                asr_backend: AsrBackend::Gemini,
+                ..Config::default()
+            },
+            events,
+            fake_capture,
+            |_, _| unreachable!(),
+            move |text, _, ready| {
+                assert_eq!(
+                    concurrent.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "Paste workers must never overlap"
+                );
+                started.send(text.to_owned())?;
+                if text == "ilk" {
+                    gate.wait();
+                }
+                let result = if ready() {
+                    paste.send(text.to_owned())?;
+                    Ok(())
+                } else {
+                    Ok(())
+                };
+                concurrent.fetch_sub(1, Ordering::SeqCst);
+                result
+            },
+            move |_, _| {
+                let (reply, response) = mpsc::channel();
+                sessions.send(reply).unwrap();
+                Session::controlled(response)
+            },
+        );
+        let limit = Duration::from_secs(2);
+        assert!(controller.start());
+        controller.stop();
+        replies
+            .recv_timeout(limit)
+            .unwrap()
+            .send(Ok("ilk".into()))
+            .unwrap();
+        assert_eq!(copying.recv_timeout(limit).unwrap(), "ilk");
+
+        // Cancel while the first paste worker is still inside wl-copy.
+        controller.cancel();
+        let deadline = Instant::now() + limit;
+        loop {
+            match receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                Event::Done(text) if text == "Kayıt iptal edildi" => break,
+                _ => {}
+            }
+        }
+        assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+
+        // Microphone capture must still start immediately while the canceled worker exits.
+        assert!(controller.start());
+        let second = replies.recv_timeout(limit).unwrap();
+        assert_eq!(controller.phase.load(Ordering::SeqCst), RECORDING);
+        controller.stop();
+        second.send(Ok("ikinci".into())).unwrap();
+
+        // The second paste worker must wait until the canceled one exits.
+        assert!(copying.recv_timeout(Duration::from_millis(120)).is_err());
+        barrier.wait();
+
+        assert_eq!(copying.recv_timeout(limit).unwrap(), "ikinci");
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "ikinci");
+        let deadline = Instant::now() + limit;
+        loop {
+            match receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                Event::Done(text) if text == "ikinci" => break,
+                Event::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
         controller.shutdown();
     }
 
