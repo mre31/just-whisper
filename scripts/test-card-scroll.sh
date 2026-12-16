@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/gnome-test-env.sh
-cp gnome-extension/{card.js,metadata.json,stylesheet.css} "$extension/"
+cp gnome-extension/{card.js,markdown.js,metadata.json,stylesheet.css} "$extension/"
 
 cat > "$extension/extension.js" <<'JS'
 import GLib from 'gi://GLib';

@@ -1,9 +1,10 @@
 use crate::{
-    assistant::{Assistant, AssistantUpdate, Turn},
+    assistant::{Assistant, AssistantUpdate, Turn, screen},
     audio::{self, AudioBuffer, Capture},
     config::{AsrBackend, Config},
     diagnostics,
     gemini::{self, Session},
+    images,
     noise::Processor,
     output,
     qwen::Qwen,
@@ -364,7 +365,8 @@ impl Pending {
 }
 
 const MIN_HOLD_DURATION: Duration = Duration::from_secs(1);
-const ASSISTANT_MIN_HOLD: Duration = Duration::from_millis(350);
+// Assistant questions ignore accidental short presses just like dictation.
+const ASSISTANT_MIN_HOLD: Duration = MIN_HOLD_DURATION;
 const TAP_MAX_DURATION: Duration = Duration::from_millis(300);
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(350);
 const DICTATION_REVEAL_DELAY: Duration = Duration::from_millis(160);
@@ -496,6 +498,7 @@ fn handle_assistant_transcript(
             }
             // A button and a spoken decision both resolve the original turn.
             // Consuming the ID here also makes double clicks harmless.
+            let mut screen = None;
             if card.approval_id.take().is_some()
                 && Assistant::is_pending_decision(&question)
                 && let Some(turn) = card.turns.last_mut()
@@ -507,11 +510,20 @@ fn handle_assistant_transcript(
                     card.turns.remove(0);
                 }
                 *next_turn_id += 1;
+                let earlier: Vec<&str> = card
+                    .turns
+                    .iter()
+                    .flat_map(|turn| [turn.question.as_str(), turn.answer.as_str()])
+                    .collect();
+                let wants_screen = screen::wants_screen(&question, &earlier);
+                screen = wants_screen.then_some(*next_turn_id);
                 card.turns.push(Turn {
                     id: *next_turn_id,
                     question: question.clone(),
                     answer: String::new(),
                     sources: Vec::new(),
+                    screen: wants_screen,
+                    images: Vec::new(),
                 });
             }
             card.visible = true;
@@ -520,8 +532,12 @@ fn handle_assistant_transcript(
             card.error = None;
             let _ = events.send(Event::AssistantCard(card.clone()));
             let _ = events.send(Event::Status("Asistan yanıtlıyor…".into()));
-            *active_gen =
-                Some(assistant.ask(question, &config.assistant_model, &config.assistant_effort));
+            *active_gen = Some(assistant.ask(
+                question,
+                screen,
+                &config.assistant_model,
+                &config.assistant_effort,
+            ));
         }
         Err(error) => {
             trace!("assistant.stt_failed");
@@ -578,6 +594,9 @@ fn spawn_with_timing(
         let mut loading: Option<Loading> = None;
         let mut noise = Processor::default();
         let (assistant_tx, assistant_rx) = mpsc::channel();
+        // Finished image downloads: (turn ID, URL, pixels).
+        let (image_tx, image_rx) = mpsc::channel::<(u64, String, Result<images::Pixels>)>();
+        images::clear();
         let assistant = spawn_assistant(assistant_tx);
         let mut assistant_card = AssistantCardState::default();
         let mut active_assistant_gen: Option<u64> = None;
@@ -687,6 +706,17 @@ fn spawn_with_timing(
                         sources,
                     } if Some(generation) == active_assistant_gen => {
                         if let Some(turn) = assistant_card.turns.last_mut() {
+                            turn.images = images::wanted(&answer)
+                                .into_iter()
+                                .map(|url| {
+                                    let tx = image_tx.clone();
+                                    let (id, key) = (turn.id, url.clone());
+                                    thread::spawn(move || {
+                                        let _ = tx.send((id, key.clone(), images::fetch(&key)));
+                                    });
+                                    images::CardImage::loading(url)
+                                })
+                                .collect();
                             turn.answer = answer;
                             turn.sources = sources;
                         }
@@ -708,6 +738,29 @@ fn spawn_with_timing(
                         let _ = events.send(Event::AssistantCard(assistant_card.clone()));
                     }
                     _ => {}
+                }
+            }
+            while let Ok((id, url, result)) = image_rx.try_recv() {
+                let image = assistant_card
+                    .turns
+                    .iter_mut()
+                    .filter(|turn| turn.id == id)
+                    .flat_map(|turn| turn.images.iter_mut())
+                    .find(|image| image.url == url && image.state == images::ImageState::Loading);
+                match image {
+                    Some(image) => {
+                        image.resolve(result);
+                        delta_dirty = true;
+                    }
+                    // The chat closed or the turn scrolled away meanwhile.
+                    None => {
+                        let current = assistant_card.turns.iter().flat_map(|turn| &turn.images);
+                        if let Ok(pixels) = result
+                            && !images::in_use(current, &pixels.path)
+                        {
+                            let _ = std::fs::remove_file(pixels.path);
+                        }
+                    }
                 }
             }
             if delta_dirty {
@@ -901,6 +954,7 @@ fn spawn_with_timing(
                     trace!("assistant.dismiss");
                     assistant_card = AssistantCardState::default();
                     let _ = events.send(Event::AssistantCard(assistant_card.clone()));
+                    images::clear();
                 }
             }
             match command {
@@ -2142,26 +2196,14 @@ mod tests {
         let mock_bin = root.join("mock-agy.sh");
         std::fs::write(
             &mock_bin,
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-printf '{"event":"init","conversation_id":"c1","init":{"tools":["search_web"]}}\n'
-turn=0
-while IFS= read -r line; do
-  turn=$((turn + 1))
-  if [[ "$*" == *gemini-pro-orchestrator-neon* ]]; then
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Başlıyorum"}}'
-    printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls -la"}}}}'
-    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Listelendi"}}'
-    continue
-  elif [[ "$line" == *listele* ]]; then
-    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"JW_ACTION Dosyaları listele"}}'
-    continue
-  fi
-  printf '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"search_web","tool_info":{"name":"search_web","parameters":{"query":"kur"}}}}\n'
-  printf '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"Cevap %d"}}\n' "$turn"
-  printf '{"event":"result","result":{"status":"SUCCESS","response":"Cevap %d"}}\n' "$turn"
-done
+            crate::assistant::mock_agy(
+                r#"if [[ "$line" == *listele* ]]; then say "JW_ACTION Dosyaları listele"; else tool search_web kur; say "Cevap $turn"; fi"#,
+                r#"
+  printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Başlıyorum"}}'
+  printf '%s\n' '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls -la"}}}}'
+  printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Listelendi"}}'
 "#,
+            ),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
@@ -2198,7 +2240,7 @@ done
                 sessions.send(reply).unwrap();
                 Session::controlled(response)
             },
-            move |tx| Assistant::spawn_with(bin, workspace, tx),
+            move |tx| Assistant::spawn_with(bin, workspace, Arc::new(|_| unreachable!()), tx),
             timing,
         );
         let limit = Duration::from_secs(3);

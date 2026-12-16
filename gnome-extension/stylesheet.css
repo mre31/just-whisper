@@ -103,3 +103,88 @@
 
 .jw-access-key:hover { background-color: #47351e; color: #ffda9b; }
 .jw-access-key:active { background-color: #2b2115; }
+
+/* Screenshot thumbnail beside a question about the screen. */
+.jw-shot {
+    width: 64px;
+    height: 36px;
+    background-color: rgba(255, 255, 255, 0.06);
+}
+
+.jw-shot-ring {
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 3px;
+}
+
+/* Brief shutter flash over the captured monitor. */
+.jw-shot-flash {
+    background-color: #ffffff;
+}
+
+/* Fenced code block in an answer. */
+.jw-code {
+    background-color: #11161f;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 10px;
+    padding: 6px 12px 10px;
+    spacing: 4px;
+}
+
+.jw-code-lang {
+    color: rgba(255, 255, 255, 0.45);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.jw-code-copy {
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 7px;
+    background-color: transparent;
+}
+
+.jw-code-copy:hover {
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.1);
+}
+
+.jw-code-copy:active {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.jw-code-text {
+    color: #e6edf3;
+    font-family: monospace;
+    font-size: 12.5px;
+}
+
+.jw-image {
+    padding: 0;
+    margin: 4px 0;
+    border-radius: 10px;
+}
+
+.jw-image-frame {
+    background-color: #11161f;
+    border-radius: 10px;
+}
+
+.jw-image:hover .jw-image-frame {
+    background-color: #1a2130;
+}
+
+.jw-image-status {
+    color: rgba(255, 255, 255, 0.45);
+    font-size: 12px;
+}
+
+.jw-image-caption {
+    color: rgba(255, 255, 255, 0.5);
+    font-size: 11px;
+}
+
+.jw-image:hover .jw-image-caption {
+    color: rgba(255, 255, 255, 0.78);
+}
