@@ -108,28 +108,51 @@ pub fn clear() {
 /// Image lines of an answer: a line holding only `![caption](url)`.
 /// The card renders exactly these lines as images.
 pub fn wanted(answer: &str) -> Vec<String> {
-    let mut urls = Vec::new();
+    let mut urls: Vec<String> = Vec::new();
+    // The card's parseAnswer reads the same lines: fenced code only shows
+    // image syntax, it never loads it.
+    let mut fence: Option<(char, usize)> = None;
     for line in answer.lines() {
-        let Some(rest) = line.trim().strip_prefix("![") else {
-            continue;
-        };
-        let Some((_, target)) = rest.split_once("](") else {
-            continue;
-        };
-        let Some(url) = target.strip_suffix(')') else {
-            continue;
-        };
-        if url.is_empty() || url.contains(char::is_whitespace) || urls.iter().any(|u| u == url) {
+        if let Some((mark, len)) = fence {
+            if fence_marker(line)
+                .is_some_and(|(c, n, rest)| c == mark && n >= len && rest.is_empty())
+            {
+                fence = None;
+            }
             continue;
         }
-        if is_web(url) || is_local(url) {
-            urls.push(url.to_owned());
-        }
-        if urls.len() == MAX_IMAGES {
-            break;
+        if let Some(url) = image_line(line) {
+            if !urls.iter().any(|u| u == url) {
+                urls.push(url.to_owned());
+            }
+            if urls.len() == MAX_IMAGES {
+                break;
+            }
+        } else if let Some((mark, len, _)) = fence_marker(line) {
+            fence = Some((mark, len));
         }
     }
     urls
+}
+
+/// The URL of a `![caption](url)` line that the card shows as an image.
+fn image_line(line: &str) -> Option<&str> {
+    let (alt, target) = line.trim().strip_prefix("![")?.split_once("](")?;
+    let url = target.strip_suffix(')')?;
+    let valid = !alt.contains(']')
+        && !url.is_empty()
+        && !url.contains(char::is_whitespace)
+        && (is_web(url) || is_local(url));
+    valid.then_some(url)
+}
+
+/// A line opening or closing a code fence: its character, length and the
+/// rest of the line after the marker.
+fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
+    let line = line.trim_start();
+    let mark = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = line.chars().take_while(|c| *c == mark).count();
+    (len >= 3).then(|| (mark, len, line[len..].trim()))
 }
 
 fn is_web(url: &str) -> bool {
@@ -393,6 +416,9 @@ fn get(url: &str, limit: u64) -> Result<Response> {
         let body = tempfile()?;
         let mut command = Command::new("curl");
         command
+            // --disable must come first: a ~/.curlrc with `location` would
+            // follow redirects past the per-hop address check.
+            .arg("--disable")
             .args(["--silent", "--show-error", "--compressed"])
             .args([
                 "--proto",
@@ -567,6 +593,18 @@ mod tests {
             wanted(answer),
             vec!["https://example.com/kedi.jpg", "~/Resimler/a.png"]
         );
+    }
+
+    #[test]
+    fn skips_image_syntax_inside_code_fences() {
+        let examples: String = (0..5)
+            .map(|i| format!("![örnek](https://example.com/{i}.png)\n"))
+            .collect();
+        let answer = format!(
+            "Söz dizimi:\n````md\n{examples}```\nhâlâ kod\n````\n\
+             ![gerçek](https://example.org/kedi.jpg)\n~~~\n![yok](https://example.org/x.png)"
+        );
+        assert_eq!(wanted(&answer), vec!["https://example.org/kedi.jpg"]);
     }
 
     #[test]

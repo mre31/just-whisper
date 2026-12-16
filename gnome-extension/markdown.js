@@ -146,6 +146,10 @@ function formatInline(text, links = []) {
 }
 
 const IMAGE_LINE = /^\s*!\[([^\]]*)\]\((\S+?)\)\s*$/;
+// Matches the app's images::MAX_IMAGES and its URL rules, so every image
+// block the card shows gets a download.
+const MAX_IMAGES = 4;
+const IMAGE_URL = /^(https?:\/\/|\/|~\/|file:\/\/\/)/;
 
 const FENCE = /^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/;
 
@@ -158,6 +162,7 @@ const FENCE = /^\s*(`{3,}|~{3,})\s*([\w+#.-]*)/;
 export function parseAnswer(answer) {
     const lines = String(answer || '').replace(/\r\n/g, '\n').split('\n');
     const blocks = [];
+    const imageUrls = new Set();
     let text = [];
     const flushText = () => {
         for (const part of text.join('\n').split(/\n{2,}/)) {
@@ -170,7 +175,10 @@ export function parseAnswer(answer) {
 
     for (let i = 0; i < lines.length; i++) {
         const image = lines[i].match(IMAGE_LINE);
-        if (image) {
+        const shown = image && IMAGE_URL.test(image[2]) &&
+            (imageUrls.has(image[2]) || imageUrls.size < MAX_IMAGES);
+        if (shown) {
+            imageUrls.add(image[2]);
             flushText();
             blocks.push({kind: 'image', raw: lines[i].trim(), alt: image[1].trim(), url: image[2]});
             continue;

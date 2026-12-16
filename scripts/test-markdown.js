@@ -81,6 +81,16 @@ check(JSON.stringify(targets) === JSON.stringify([
 check(links.find(l => l.target.startsWith('https://unsplash')).text === 'Unsplash', 'Link label');
 check(!isPath('/usr/bin/ls -la') && !isPath('/tmp/a; rm x') && isPath('~/Belgeler'), 'Path heuristics');
 check(renderMarkdown('[x](javascript:alert(1))').links.length === 0, 'Only web and file targets');
+// The card shows only image lines the app downloads: outside fences,
+// web or local URLs, at most four distinct.
+const many = parseAnswer('```md\n![a](https://e.com/0.png)\n```\n' +
+    [1, 2, 3, 4, 5].map(i => `![r${i}](https://e.com/${i}.png)`).join('\n') +
+    '\n![tekrar](https://e.com/1.png)\n![veri](data:image/png;base64,AAAA)');
+const shownImages = many.filter(b => b.kind === 'image').map(b => b.url);
+check(JSON.stringify(shownImages) === JSON.stringify(['https://e.com/1.png', 'https://e.com/2.png',
+    'https://e.com/3.png', 'https://e.com/4.png', 'https://e.com/1.png']),
+`Images shown: ${JSON.stringify(shownImages)}`);
+
 // Each link keeps its own span, even when labels repeat.
 const twice = renderMarkdown('**Bak:** [burada](https://one.example) & [burada](https://two.example), ' +
     'burada değil. `~/Belgeler` ve <b>');
