@@ -298,14 +298,17 @@ impl Pending {
     }
 }
 
+const MIN_HOLD_DURATION: Duration = Duration::from_secs(1);
+
 pub fn spawn(config: Config, events: Sender<Event>) -> Controller {
-    spawn_with(
+    spawn_with_min_hold(
         config,
         events,
         Capture::start,
         load,
         output::insert,
         Session::start,
+        MIN_HOLD_DURATION,
     )
 }
 
@@ -314,13 +317,34 @@ struct PasteJob {
     cancelled: bool,
 }
 
+#[cfg(test)]
 fn spawn_with(
+    config: Config,
+    events: Sender<Event>,
+    capture_audio: impl Fn() -> Result<Capture> + Send + 'static,
+    load_model: impl Fn(&Config, &Sender<Event>) -> Loading + Send + 'static,
+    insert_text: impl Fn(&str, &str, &dyn Fn() -> bool) -> Result<()> + Send + Sync + 'static,
+    start_live: impl Fn(&Config, Arc<AtomicBool>) -> Session + Send + 'static,
+) -> Controller {
+    spawn_with_min_hold(
+        config,
+        events,
+        capture_audio,
+        load_model,
+        insert_text,
+        start_live,
+        Duration::ZERO,
+    )
+}
+
+fn spawn_with_min_hold(
     mut config: Config,
     events: Sender<Event>,
     capture_audio: impl Fn() -> Result<Capture> + Send + 'static,
     load_model: impl Fn(&Config, &Sender<Event>) -> Loading + Send + 'static,
     insert_text: impl Fn(&str, &str, &dyn Fn() -> bool) -> Result<()> + Send + Sync + 'static,
     start_live: impl Fn(&Config, Arc<AtomicBool>) -> Session + Send + 'static,
+    min_hold: Duration,
 ) -> Controller {
     let (sender, receiver) = mpsc::channel();
     let phase = Arc::new(AtomicU8::new(IDLE));
@@ -335,6 +359,7 @@ fn spawn_with(
     };
     thread::spawn(move || {
         let mut capture: Option<Capture> = None;
+        let mut capture_started: Option<Instant> = None;
         let mut live: Option<Session> = None;
         let mut next_id = 0;
         let mut last_audio = (0, Instant::now());
@@ -559,6 +584,7 @@ fn spawn_with(
                             // Start capture BEFORE launching model I/O. Every sample is retained.
                             let _ = events.send(Event::Recording(recording.buffer.clone()));
                             capture = Some(recording);
+                            capture_started = Some(at);
                             if config.asr_backend == AsrBackend::Gemini {
                                 live = Some(start_live(&config, live_abort.clone()));
                             } else if resident.model.is_none() && loading.is_none() {
@@ -586,6 +612,7 @@ fn spawn_with(
                     live_abort = Arc::new(AtomicBool::new(false));
                     live = None;
                     let was_recording = capture.is_some();
+                    capture_started = None;
                     if let Some(mut recording) = capture.take() {
                         recording.request_stop();
                         let id = next_id;
@@ -623,9 +650,41 @@ fn spawn_with(
                         trace!("release.ignored");
                         continue;
                     };
-                    trace!("capture.release queue_ms={}", at.elapsed().as_millis());
+                    let started = capture_started.take();
+                    let held = started
+                        .map(|since| at.saturating_duration_since(since))
+                        .unwrap_or(min_hold);
+                    let has_capture_error = recording.buffer.lock().unwrap().error.is_some();
+                    trace!(
+                        "capture.release queue_ms={} held_ms={}",
+                        at.elapsed().as_millis(),
+                        held.as_millis()
+                    );
                     recording.request_stop();
                     let _ = volume.send((next_id, 100));
+                    if !has_capture_error && held < min_hold {
+                        trace!("capture.short held_ms={}", held.as_millis());
+                        // Drop only this take's live session so earlier pending takes survive.
+                        drop(live.take());
+                        let id = next_id;
+                        thread::spawn(move || {
+                            diagnostics::set_take(id);
+                            drop(recording);
+                        });
+                        if config.load_on_press {
+                            loading = None;
+                        }
+                        resident.finish_use(Instant::now());
+                        let active_paste = pasting.as_ref().is_some_and(|job| !job.cancelled);
+                        if pending.is_empty() && !active_paste {
+                            phase.store(IDLE, Ordering::SeqCst);
+                            let _ = events.send(Event::Done("Kayıt çok kısa".into()));
+                        } else {
+                            phase.store(PROCESSING, Ordering::SeqCst);
+                            let _ = events.send(Event::Processing);
+                        }
+                        continue;
+                    }
                     phase.store(PROCESSING, Ordering::SeqCst);
                     let _ = events.send(Event::Processing);
                     if let Some(session) = live.take() {
@@ -999,6 +1058,93 @@ mod tests {
                 .unwrap()
             {
                 Event::Done(text) if text == "ikinci" => break,
+                Event::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+        controller.shutdown();
+    }
+
+    #[test]
+    fn short_press_under_threshold_dismisses_immediately_and_preserves_prior_take() {
+        let (events, receiver) = mpsc::channel();
+        let (sessions, replies) = mpsc::channel();
+        let (paste, pasted) = mpsc::channel();
+        let min_hold = Duration::from_millis(120);
+        let controller = spawn_with_min_hold(
+            Config {
+                asr_backend: AsrBackend::Gemini,
+                ..Config::default()
+            },
+            events,
+            fake_capture,
+            |_, _| unreachable!(),
+            move |text, _, _| {
+                paste.send(text.to_owned())?;
+                Ok(())
+            },
+            move |_, _| {
+                let (reply, response) = mpsc::channel();
+                sessions.send(reply).unwrap();
+                Session::controlled(response)
+            },
+            min_hold,
+        );
+        let limit = Duration::from_secs(2);
+
+        // A quick tap below the minimum hold must return straight to IDLE without Processing or paste.
+        assert!(controller.start());
+        let _short_reply = replies.recv_timeout(limit).unwrap();
+        assert!(matches!(
+            receiver.recv_timeout(limit).unwrap(),
+            Event::Recording(_)
+        ));
+        controller.stop();
+        match receiver.recv_timeout(limit).unwrap() {
+            Event::Done(text) => assert_eq!(text, "Kayıt çok kısa"),
+            _ => panic!("Expected immediate short-press dismissal"),
+        }
+        assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+        assert!(pasted.recv_timeout(Duration::from_millis(80)).is_err());
+
+        // A full hold (>= min_hold) proceeds normally, and a short tap while it is
+        // pending does not cancel or delay the earlier take.
+        assert!(controller.start());
+        let first_reply = replies.recv_timeout(limit).unwrap();
+        assert!(matches!(
+            receiver.recv_timeout(limit).unwrap(),
+            Event::Recording(_)
+        ));
+        thread::sleep(min_hold + Duration::from_millis(25));
+        controller.stop();
+        assert!(matches!(
+            receiver.recv_timeout(limit).unwrap(),
+            Event::Processing
+        ));
+
+        // Accidental quick tap while first take is still waiting for Gemini.
+        assert!(controller.start());
+        let _accidental_reply = replies.recv_timeout(limit).unwrap();
+        assert!(matches!(
+            receiver.recv_timeout(limit).unwrap(),
+            Event::Recording(_)
+        ));
+        controller.stop();
+        assert!(matches!(
+            receiver.recv_timeout(limit).unwrap(),
+            Event::Processing
+        ));
+
+        first_reply.send(Ok("gerçek kayıt".into())).unwrap();
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "gerçek kayıt");
+        let deadline = Instant::now() + limit;
+        loop {
+            match receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                Event::Done(text) if text == "gerçek kayıt" => break,
                 Event::Error(error) => panic!("{error}"),
                 _ => {}
             }
