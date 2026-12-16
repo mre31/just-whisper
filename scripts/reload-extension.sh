@@ -19,7 +19,7 @@ flock 9
 stage=$(mktemp -d "$extension/.stage-XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/runtime"
-install -m644 overlay.js animation.js card.js stylesheet.css "$stage/runtime/"
+install -m644 overlay.js animation.js card.js markdown.js stylesheet.css "$stage/runtime/"
 digest=$(cd "$stage/runtime" && sha256sum -- * | sha256sum)
 revision="runtime-${digest%% *}"
 previous=$(readlink "$extension/current" || true)

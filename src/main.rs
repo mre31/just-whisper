@@ -8,6 +8,7 @@ mod engine;
 mod evdev_hotkey;
 mod gemini;
 mod hotkey;
+mod images;
 mod models;
 mod noise;
 mod output;

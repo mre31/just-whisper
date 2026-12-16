@@ -59,7 +59,7 @@ Ardından oturumu kapatıp açın. `input` grubu klavye aygıtlarına genel okum
 
 ## Sesli asistan ve işlem onayı
 
-Antigravity CLI (`agy`) kurulu olmalı. İlk kullanımda terminalde `agy login` çalıştırın. Dikte → Asistan modu açıkken konuşma tuşuna kısa basın, ikinci basışta tuşu basılı tutup konuşun. Kart açıkken aynı hareketle sohbete devam edebilirsiniz.
+Antigravity CLI (`agy`) kurulu olmalı. İlk kullanımda terminalde `agy login` çalıştırın. Dikte → Asistan modu açıkken konuşma tuşuna kısa basın, ikinci basışta tuşu basılı tutup konuşun. Kart açıkken aynı hareketle sohbete devam edebilirsiniz. Dikte gibi asistan da 1 saniyeden kısa basılı tutmaları yok sayar; kazara yapılan basışlar soru olarak gönderilmez.
 
 Her sohbet, ayarlardaki modelle başlar. Bu [özel ajanın](https://antigravity.google/docs/subagents/?app=cli) tek aracı `search_web`. Bilgi soruları ve “Nasıl yaparım?” soruları burada yanıtlanır. Bilgisayarınızda bir işlem istediğinizde asistan önce planı gösterir.
 
@@ -71,6 +71,26 @@ Her sohbet, ayarlardaki modelle başlar. Bu [özel ajanın](https://antigravity.
 İşlem sırasında Neon her adımı “Dosyanın içeriğini doğruluyorum.” gibi kısa bir cümleyle anlatır. Bu cümleler son yanıta ve kopyalanan metne eklenmez. Neon bir adım için açıklama göndermezse kartta işlem türü ve varsa gösterilebilen ayrıntılar görünür.
 
 Kartın çevresinde **ince kırmızı çerçeve** görünürken aynı sohbetin sonraki işlemleri için yeniden onay sorulmaz. Her işlemde ayrı bir Orchestrator (Neon) oturumu (`gemini-pro-orchestrator-neon`) açılır. Bu oturum, terminal ve dosya erişimi dahil AGY’nin tüm varsayılan araçlarını kullanabilir. Komutlar kullanıcı hesabınızın yetkileriyle çalışır. [AGY izin kuralları](https://antigravity.google/docs/permissions/?tab=cli) geçerliliğini korur. İlk ajan, isteğinizi ve bağlamı Neon’a iletir ve sonucu sonraki sorularda kullanır. İzin yalnızca bellekte tutulur. Asistanı kapatmak, modelini veya düşünme düzeyini değiştirmek de sohbeti sonlandırır.
+
+### Ekrana bakan sorular
+
+Sorunuzda ekranınızdan söz ettiğinizde asistan ekranınızı görür. Örneğin “Ekranımdaki hata ne?”, “Ekrandaki tabloyu özetle”, “Şu an gördüğün sayfada ne yazıyor?” ya da “Bunu görüyor musun?” diyebilirsiniz.
+
+Adını söylemeden bir şeyi işaret ettiğinizde de ekran görüntüsü alınır: “Bu hata ne demek?”, “Bu şarkı hangi şarkı?”, “Şu videodaki adam kim?”, “Burası neresi?”, “Bu ne?” ya da “What is this?”. Şu an ne yaptığınızı sorduğunuzda da alınır: “Hangi uygulamayı kullanıyorum?”, “Ne izliyorum?”, “Hangi sitedeyim?”. Konuşmada o şeyden daha önce söz edildiyse soru konuşmaya bağlı sayılır. Örneğin önceki cevap bir hatayı anlatıyorsa “Bu hatayı nasıl düzeltirim?” ekran görüntüsü almaz. Tek başına “bu ne?” ya da “bunu çevir” yalnızca yeni bir konuşmanın ilk sorusunda ekranı gösterir. “Ekran kartım hangisi?”, “Ekran görüntüsü nasıl alınır?” veya “Bu hafta hava nasıl?” gibi sorular ekran görüntüsü almaz.
+
+Görüntüyü GNOME eklentisi alır. Etkin pencerenin bulunduğu monitör yakalanır; asistan kartı ve kapsül görüntüye girmez. Görüntü küçülerek karta uçar ve sorunun yanında küçük bir resim olarak kalır. Görüntü diske yazılmaz. Eklenti, görüntüyü yalnızca uygulamanın kendi oturum veri yolu adını (`io.github.justwhisper.App`) taşıyan sürece verir; başka süreçlerin isteğini reddeder.
+
+Görüntü en fazla 2560 piksel genişliğe küçültülür ve JPEG olarak yalnızca o soruyla birlikte Hydrogen’e gönderilir. Böylece Antigravity üzerinden Google’a ulaşır. Hydrogen görüntüyü araç kullanmadan doğrudan model girdisi olarak görür; dosya veya terminal erişimi yoktur. Bunun için ilk ajan `agy acp` (Agent Client Protocol) ile çalışır, çünkü Antigravity’nin `stream-json` girdisi yalnızca metin kabul eder. Bir işlem ekrandaki bilgiye dayanıyorsa Hydrogen ilgili ayrıntıları (dosya adı, hata metni gibi) Neon’a yazıyla iletir. Neon ekran görüntüsünü görmez.
+
+Eklenti güncel değilse kartta “GNOME eklentisinin güncel sürümü gerekli” uyarısı görünür. Güncellemek için `bash scripts/reload-extension.sh` çalıştırın.
+
+### Kartta kod, görsel ve bağlantılar
+
+Cevaplardaki kod blokları renklendirilmiş, eş aralıklı bir kutuda görünür. Kutunun **Kopyala** düğmesi yalnızca kodu panoya kopyalar.
+
+İki ajan da kartta görsel gösterebilir. Ajan bir görseli kendi satırında `![açıklama](adres)` olarak yazar; Hydrogen web görselleri, Neon bilgisayardaki dosyalar için. Adres bir web sayfasıysa sayfanın önizleme görseli (`og:image`) kullanılır. Görselleri Shell değil uygulama indirir ve çözer: yalnızca herkese açık IP adreslerine bağlanılır, yönlendirmeler tek tek denetlenir, SVG ve çok büyük görseller reddedilir. Çözülen görsel en fazla 1000 piksele küçültülüp `~/.cache/just-whisper/images/` altında ham piksel olarak tutulur ve kart kapanınca silinir. Görsele tıklamak kaynağını açar.
+
+Cevaptaki web bağlantıları, dosya ve klasör yolları tıklanabilir. Klasörler dosya yöneticisinde, dosyalar varsayılan uygulamayla açılır. Çalıştırılabilir dosyalar ve `.desktop` başlatıcıları çalıştırılmaz; yalnızca dosya yöneticisinde gösterilir. Neon, söz ettiği dosya ve klasörleri tam yol olarak yazar.
 
 ## GNOME kurulumu
 
@@ -212,15 +232,18 @@ GJS ve GTK 3 kuruluysa göstergeyi mikrofona veya masaüstü oturumuna ihtiyaç 
 
 ```sh
 gjs -m scripts/test-overlay.js
+gjs -m scripts/test-markdown.js
 # XWayland oturumunda yüksek ölçekli kapsülü de denetlemek için
 GDK_SCALE=2 gjs -m scripts/test-overlay.js --hidpi
 ```
 
-GNOME Shell kuruluysa aşağıdaki testler ayrı bir D-Bus oturumunda sanal ekran açarak takip sorularında kaydırmayı, sürüm değişimini ve hatalı yüklemelerden sonra eski sürümün korunmasını denetler.
+GNOME Shell kuruluysa aşağıdaki testler ayrı bir D-Bus oturumunda sanal ekran açarak takip sorularında kaydırmayı, karttaki görselleri ve bağlantıları, sürüm değişimini ve hatalı yüklemelerden sonra eski sürümün korunmasını denetler.
 
 ```sh
 bash scripts/test-card-scroll.sh
+bash scripts/test-card-media.sh
 bash scripts/test-extension-reload.sh
+bash scripts/test-screen-capture.sh
 ```
 
 GTK oturumunda sayfa geçişlerini, Türkçe aramayı, model seçimini ve küçük pencerede indirme kontrollerini doğrulamak için:

@@ -1,10 +1,13 @@
 mod activity;
 mod consent;
+pub mod screen;
 
 use crate::config;
 use activity::format_tool_activity;
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use consent::Consent;
+use screen::Shot;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -30,6 +33,7 @@ const ACTION_PROMPT: &str = include_str!("assistant/action.md");
 const ACTION_MODEL: &str = "gemini-pro-orchestrator-neon";
 const ACTION_PREFIX: &str = "JW_ACTION ";
 const REVOKE: &str = "JW_REVOKE";
+const SOURCES: &str = "JW_SOURCES";
 const SEARCH_SETTINGS: &str = r#"{"toolPermission":"always-proceed","permissions":{"deny":["command(*)","write_file(*)","read_file(*)","mcp(*)"]}}"#;
 const ACTION_SETTINGS: &str = r#"{"toolPermission":"always-proceed"}"#;
 
@@ -45,6 +49,10 @@ pub struct Turn {
     pub question: String,
     pub answer: String,
     pub sources: Vec<Source>,
+    /// The question refers to the screen. The app attaches a screenshot.
+    pub screen: bool,
+    /// Images the answer shows, in `![caption](url)` lines.
+    pub images: Vec<crate::images::CardImage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +89,7 @@ enum WorkerCommand {
     Ask {
         generation: u64,
         question: String,
+        screen: Option<u64>,
         model: String,
         effort: String,
     },
@@ -132,6 +141,9 @@ impl Children {
     }
 }
 
+/// Takes a screenshot for the turn with the given ID.
+pub type Capture = Arc<dyn Fn(u64) -> Result<Shot> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Assistant {
     sender: Sender<WorkerCommand>,
@@ -148,12 +160,18 @@ impl Assistant {
     }
 
     pub fn spawn(updates: Sender<AssistantUpdate>) -> Self {
-        Self::spawn_with(resolve_agy_binary(), workspace_dir(), updates)
+        Self::spawn_with(
+            resolve_agy_binary(),
+            workspace_dir(),
+            Arc::new(screen::capture),
+            updates,
+        )
     }
 
     pub fn spawn_with(
         binary: PathBuf,
         workspace: PathBuf,
+        capture: Capture,
         updates: Sender<AssistantUpdate>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel();
@@ -166,6 +184,7 @@ impl Assistant {
             run_worker(
                 binary,
                 workspace,
+                capture,
                 receiver,
                 updates,
                 worker_gen,
@@ -187,7 +206,9 @@ impl Assistant {
         });
     }
 
-    pub fn ask(&self, question: String, model: &str, effort: &str) -> u64 {
+    /// `screen` names the card turn that receives the screenshot when the
+    /// question refers to the user's screen.
+    pub fn ask(&self, question: String, screen: Option<u64>, model: &str, effort: &str) -> u64 {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Cancel an active operator without losing the parked Hydrogen chat.
         self.children.action.stop();
@@ -197,6 +218,7 @@ impl Assistant {
         let _ = self.sender.send(WorkerCommand::Ask {
             generation,
             question,
+            screen,
             model: model.trim().to_owned(),
             effort: effort.trim().to_owned(),
         });
@@ -249,53 +271,75 @@ fn ensure_agent_workspace(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-struct LiveProcess {
-    model: String,
-    effort: String,
+struct Pipes {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: Arc<Mutex<String>>,
+}
+
+impl Pipes {
+    fn stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn read_line(&mut self, line: &mut String) -> Result<()> {
+        line.clear();
+        let read = self
+            .stdout
+            .read_line(line)
+            .context("Asistan yanıtı okunamadı")?;
+        if read == 0 {
+            let detail = self.stderr();
+            if !detail.is_empty() {
+                bail!("{detail}");
+            }
+            bail!("Antigravity oturumu sonuç alınamadan kapandı");
+        }
+        Ok(())
+    }
 }
 
 fn spawn_process(
     binary: &Path,
     workspace: &Path,
     model: &str,
-    effort: &str,
     slot: &ChildSlot,
     role: Role,
-) -> Result<LiveProcess> {
+) -> Result<Pipes> {
     ensure_agent_workspace(workspace)?;
-    trace!("assistant.spawn model={model} effort={effort}");
+    trace!("assistant.spawn model={model}");
 
     let mut command = Command::new(binary);
     crate::process::stop_with_parent(&mut command);
     command
         .process_group(0)
         .current_dir(workspace)
-        .args([
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--disable-slash-commands",
-        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     match role {
-        Role::Search => command.args(["--agent", AGENT_NAME, "--settings", SEARCH_SETTINGS]),
+        // ACP is the only AGY interface that accepts image prompts. The chat
+        // agent keeps its single web search tool and never reads files.
+        Role::Search => command.args(["--agent", AGENT_NAME, "--settings", SEARCH_SETTINGS, "acp"]),
         // Use the stock AGY agent with its complete tool set. No custom
         // tool list, inherited search restrictions or search model effort.
-        Role::Action => command.args(["--settings", ACTION_SETTINGS]),
+        Role::Action => command
+            .args([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--settings",
+                ACTION_SETTINGS,
+                "--model",
+            ])
+            .arg(model),
     };
-    if !model.is_empty() {
-        command.args(["--model", model]);
-    }
-    if !effort.is_empty() {
-        command.args(["--effort", effort]);
-    }
 
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -340,13 +384,201 @@ fn spawn_process(
 
     *slot.0.lock().unwrap() = Some(child);
 
-    Ok(LiveProcess {
-        model: model.to_owned(),
-        effort: effort.to_owned(),
+    Ok(Pipes {
         stdin,
         stdout: BufReader::new(stdout),
         stderr,
     })
+}
+
+/// The Hydrogen chat over the Agent Client Protocol (JSON-RPC on stdio).
+struct AcpSession {
+    model: String,
+    effort: String,
+    pipes: Pipes,
+    session: String,
+    next_id: u64,
+}
+
+impl AcpSession {
+    fn start(
+        binary: &Path,
+        workspace: &Path,
+        model: &str,
+        effort: &str,
+        slot: &ChildSlot,
+    ) -> Result<Self> {
+        let pipes = spawn_process(binary, workspace, model, slot, Role::Search)?;
+        let mut acp = Self {
+            model: model.to_owned(),
+            effort: effort.to_owned(),
+            pipes,
+            session: String::new(),
+            next_id: 0,
+        };
+        acp.call(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false,
+                },
+            }),
+        )?;
+        let created = acp.call("session/new", json!({"cwd": workspace, "mcpServers": []}))?;
+        acp.session = created
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .context("Antigravity oturumu açılamadı")?
+            .to_owned();
+        for (option, value) in [("model", model), ("thought_level", effort)] {
+            if !value.is_empty() {
+                let session = acp.session.clone();
+                acp.call(
+                    "session/set_config_option",
+                    json!({"sessionId": session, "configId": option, "value": value}),
+                )?;
+            }
+        }
+        Ok(acp)
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        // Keep the ID first. Fixed key order makes the stream easy to audit.
+        writeln!(
+            self.pipes.stdin,
+            r#"{{"jsonrpc":"2.0","id":{},"method":"{method}","params":{params}}}"#,
+            self.next_id
+        )?;
+        self.pipes.stdin.flush()?;
+        Ok(self.next_id)
+    }
+
+    /// Reads until the response to `id`, passing session updates on.
+    fn wait(
+        &mut self,
+        id: u64,
+        mut on_update: impl FnMut(StreamItem) -> Result<()>,
+    ) -> Result<Value> {
+        let mut line = String::new();
+        loop {
+            self.pipes.read_line(&mut line)?;
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if let Some(method) = message.get("method").and_then(Value::as_str) {
+                if let Some(request) = message.get("id") {
+                    self.refuse(request, method, message.get("params"))?;
+                } else if method == "session/update"
+                    && let Some(item) = message
+                        .get("params")
+                        .and_then(|params| params.get("update"))
+                        .and_then(parse_acp_update)
+                {
+                    on_update(item)?;
+                }
+                continue;
+            }
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = message.get("error") {
+                let detail = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Asistan yanıt veremedi");
+                bail!("{detail}");
+            }
+            return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(method, params)?;
+        self.wait(id, |_| Ok(()))
+    }
+
+    /// The chat never grants tools beyond its agent definition, and it
+    /// offers the agent no client file system or terminal.
+    fn refuse(&mut self, id: &Value, method: &str, params: Option<&Value>) -> Result<()> {
+        let reject = params
+            .and_then(|params| params.get("options"))
+            .and_then(Value::as_array)
+            .and_then(|options| {
+                options.iter().find(|option| {
+                    option
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind.starts_with("reject"))
+                })
+            })
+            .and_then(|option| option.get("optionId"));
+        let reply = match (method, reject) {
+            ("session/request_permission", Some(option)) => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"outcome": {"outcome": "selected", "optionId": option}},
+            }),
+            ("session/request_permission", None) => json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"outcome": {"outcome": "cancelled"}},
+            }),
+            _ => json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": "Method not found"},
+            }),
+        };
+        trace!("assistant.refused method={method}");
+        writeln!(self.pipes.stdin, "{reply}")?;
+        self.pipes.stdin.flush()?;
+        Ok(())
+    }
+
+    fn prompt(&mut self, text: &str, shot: Option<&Shot>, turn: &Request) -> Result<u64> {
+        let mut blocks = Vec::new();
+        if let Some(shot) = shot {
+            blocks.push(json!({
+                "type": "image",
+                "mimeType": shot.mime,
+                "data": base64::engine::general_purpose::STANDARD.encode(&shot.data),
+            }));
+        }
+        blocks.push(json!({"type": "text", "text": text}));
+        let session = self.session.clone();
+        // A reset may have happened during process startup.
+        turn.check_current()?;
+        self.send(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": blocks}),
+        )
+    }
+
+    fn reply(&mut self, id: u64, turn: &Request) -> Result<Reply> {
+        let mut builder = ReplyBuilder::new(turn, Role::Search);
+        let result = self.wait(id, |item| {
+            turn.check_current()?;
+            builder.push(item).map(drop)
+        })?;
+        turn.check_current()?;
+        let reason = result
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn");
+        trace!("assistant.turn_done stop={reason}");
+        // A long answer cut at the token limit is still worth showing.
+        let status = match reason {
+            "end_turn" | "max_tokens" | "max_turn_requests" => "SUCCESS".to_owned(),
+            other => other.to_uppercase(),
+        };
+        builder
+            .push(StreamItem::Result {
+                status,
+                response: String::new(),
+                error: String::new(),
+            })?
+            .context("Asistan yanıt veremedi")
+    }
 }
 
 struct Reply {
@@ -394,8 +626,9 @@ struct Task {
 struct Chat {
     binary: PathBuf,
     workspace: PathBuf,
+    capture: Capture,
     children: Arc<Children>,
-    search: Option<LiveProcess>,
+    search: Option<AcpSession>,
     approved: bool,
     pending: Option<Task>,
     previous_result: Option<String>,
@@ -404,19 +637,19 @@ struct Chat {
 }
 
 impl Chat {
-    fn search_session(&mut self, model: &str, effort: &str) -> Result<&mut LiveProcess> {
+    fn search_session(&mut self, model: &str, effort: &str) -> Result<&mut AcpSession> {
         if !self.search.as_ref().is_some_and(|live| {
             live.model == model && live.effort == effort && self.children.search.alive()
         }) {
             self.children.search.stop();
+            self.search = None;
             self.reconnect = !self.recent.is_empty();
-            self.search = Some(spawn_process(
+            self.search = Some(AcpSession::start(
                 &self.binary,
                 &self.workspace,
                 model,
                 effort,
                 &self.children.search,
-                Role::Search,
             )?);
         }
         Ok(self.search.as_mut().unwrap())
@@ -426,6 +659,7 @@ impl Chat {
         &mut self,
         turn: &Request,
         mut question: String,
+        screen: Option<u64>,
         model: &str,
         effort: &str,
     ) -> Result<Reply> {
@@ -458,25 +692,44 @@ impl Chat {
             _ => {}
         }
 
+        // Capture before the model starts, while the screen still shows
+        // what the user referred to. The Shell hides the card for it.
+        let shot = match screen {
+            Some(card_turn) => {
+                turn.check_current()?;
+                turn.activity("Ekrana bakıyorum…".into());
+                trace!("assistant.capture");
+                Some((self.capture)(card_turn)?)
+            }
+            None => None,
+        };
+
         self.children.reading_search.store(true, Ordering::SeqCst);
         turn.check_current()?;
         self.search_session(model, effort)?;
         let input = self.search_input(&question);
         let live = self.search.as_mut().unwrap();
-        if let Err(error) = send_input(live, &input, turn) {
-            // Only retry search. Replaying an operator request could repeat a change.
-            turn.check_current()?;
-            let detail = live.stderr.lock().unwrap().trim().to_owned();
-            if !detail.is_empty() {
-                bail!("{detail}");
+        let id = match live.prompt(&input, shot.as_ref(), turn) {
+            Ok(id) => id,
+            Err(error) => {
+                // Only retry search. Replaying an operator request could repeat a change.
+                turn.check_current()?;
+                let detail = live.pipes.stderr();
+                if !detail.is_empty() {
+                    bail!("{detail}");
+                }
+                self.children.search.stop();
+                self.search = None;
+                self.search_session(model, effort)?;
+                let input = self.search_input(&question);
+                self.search
+                    .as_mut()
+                    .unwrap()
+                    .prompt(&input, shot.as_ref(), turn)
+                    .with_context(|| format!("Asistana soru gönderilemedi: {error}"))?
             }
-            self.search = None;
-            self.search_session(model, effort)?;
-            let input = self.search_input(&question);
-            send_input(self.search.as_mut().unwrap(), &input, turn)
-                .with_context(|| format!("Asistana soru gönderilemedi: {error}"))?;
-        }
-        let reply = read_reply(self.search.as_mut().unwrap(), turn, Role::Search)?;
+        };
+        let reply = self.search.as_mut().unwrap().reply(id, turn)?;
         self.children.reading_search.store(false, Ordering::SeqCst);
         self.reconnect = false;
         self.previous_result = None;
@@ -538,7 +791,6 @@ impl Chat {
             &self.binary,
             &self.workspace,
             ACTION_MODEL,
-            "",
             &self.children.action,
             Role::Action,
         )?;
@@ -561,6 +813,7 @@ impl Chat {
 fn run_worker(
     binary: PathBuf,
     workspace: PathBuf,
+    capture: Capture,
     receiver: mpsc::Receiver<WorkerCommand>,
     updates: Sender<AssistantUpdate>,
     generation_counter: Arc<AtomicU64>,
@@ -569,6 +822,7 @@ fn run_worker(
     let mut chat = Chat {
         binary,
         workspace,
+        capture,
         children,
         search: None,
         approved: false,
@@ -596,6 +850,7 @@ fn run_worker(
             WorkerCommand::Ask {
                 generation,
                 question,
+                screen,
                 model,
                 effort,
             } => {
@@ -607,7 +862,7 @@ fn run_worker(
                 let prompt: String = question.chars().take(2048).collect();
                 let result = turn
                     .check_current()
-                    .and_then(|()| chat.ask(&turn, question, &model, &effort));
+                    .and_then(|()| chat.ask(&turn, question, screen, &model, &effort));
                 if chat.children.reading_search.swap(false, Ordering::SeqCst) {
                     // A failed or interrupted search cannot safely reuse its stream.
                     chat.children.search.stop();
@@ -648,7 +903,7 @@ fn run_worker(
     chat.children.stop();
 }
 
-fn send_input(live: &mut LiveProcess, question: &str, turn: &Request) -> Result<()> {
+fn send_input(live: &mut Pipes, question: &str, turn: &Request) -> Result<()> {
     let payload = json!({"event": "user", "message": {"content": question}});
     // A reset may have happened during process startup.
     turn.check_current()?;
@@ -657,63 +912,82 @@ fn send_input(live: &mut LiveProcess, question: &str, turn: &Request) -> Result<
     Ok(())
 }
 
-fn read_reply(live: &mut LiveProcess, turn: &Request, role: Role) -> Result<Reply> {
-    let mut streamed = String::new();
-    let mut progress = activity::Progress::default();
-    let mut used_tool = false;
-    let mut sources = Vec::<Source>::new();
-    let mut seen_urls = HashSet::<String>::new();
-    let mut line = String::new();
+/// Splits the app-only source line from the answer. While streaming, a
+/// partial marker at the start of the last line is hidden too.
+fn split_sources(text: &str) -> (&str, &str) {
+    if let Some(index) = text.find(SOURCES) {
+        return (&text[..index], &text[index + SOURCES.len()..]);
+    }
+    let start = text.rfind('\n').map_or(0, |index| index + 1);
+    let last = text[start..].trim_start();
+    if !last.is_empty() && SOURCES.starts_with(last) {
+        return (&text[..start], "");
+    }
+    (text, "")
+}
 
-    loop {
-        line.clear();
-        let read = live
-            .stdout
-            .read_line(&mut line)
-            .context("Asistan yanıtı okunamadı")?;
-        turn.check_current()?;
-        if read == 0 {
-            let stderr_text = live.stderr.lock().unwrap().trim().to_owned();
-            if !stderr_text.is_empty() {
-                bail!("{stderr_text}");
-            }
-            bail!("Antigravity oturumu sonuç alınamadan kapandı");
+/// Turns AGY events of either interface into the card's live updates and the
+/// final reply. Hides routing markers and operator progress reports.
+struct ReplyBuilder<'a, 'b> {
+    turn: &'a Request<'b>,
+    role: Role,
+    streamed: String,
+    progress: activity::Progress,
+    used_tool: bool,
+    sources: Vec<Source>,
+    seen_urls: HashSet<String>,
+    shown: usize,
+}
+
+impl<'a, 'b> ReplyBuilder<'a, 'b> {
+    fn new(turn: &'a Request<'b>, role: Role) -> Self {
+        Self {
+            turn,
+            role,
+            streamed: String::new(),
+            progress: activity::Progress::default(),
+            used_tool: false,
+            sources: Vec::new(),
+            seen_urls: HashSet::new(),
+            shown: 0,
         }
+    }
 
-        let Some(item) = parse_stream_line(&line) else {
-            continue;
-        };
-
+    fn push(&mut self, item: StreamItem) -> Result<Option<Reply>> {
         match item {
             StreamItem::Activity(text) => {
-                used_tool = true;
+                self.used_tool = true;
                 trace!("assistant.activity");
-                progress.flush(&mut streamed);
-                turn.activity(progress.for_tool(text));
+                self.progress.flush(&mut self.streamed);
+                self.turn.activity(self.progress.for_tool(text));
             }
             StreamItem::ToolSources(found) => {
-                used_tool = true;
-                if role == Role::Search {
-                    merge_sources(&mut sources, &mut seen_urls, found);
+                self.used_tool = true;
+                if self.role == Role::Search {
+                    merge_sources(&mut self.sources, &mut self.seen_urls, found);
                 }
             }
             StreamItem::TextDelta(delta) => {
-                let before = streamed.len();
-                if role == Role::Action {
-                    progress.push(&delta, &mut streamed);
+                if self.role == Role::Action {
+                    self.progress.push(&delta, &mut self.streamed);
                 } else {
-                    streamed.push_str(&delta);
+                    self.streamed.push_str(&delta);
                 }
-                let start = streamed.trim_start();
-                if streamed.len() != before
+                let visible = match self.role {
+                    Role::Search => split_sources(&self.streamed).0,
+                    Role::Action => &self.streamed,
+                };
+                let start = visible.trim_start();
+                if visible.len() != self.shown
                     && !REVOKE.starts_with(start)
                     && !start.starts_with(REVOKE)
-                    && !(role == Role::Search
+                    && !(self.role == Role::Search
                         && (ACTION_PREFIX.starts_with(start) || start.starts_with(ACTION_PREFIX)))
                 {
-                    let _ = turn.updates.send(AssistantUpdate::Delta {
-                        generation: turn.generation,
-                        text: streamed.clone(),
+                    self.shown = visible.len();
+                    let _ = self.turn.updates.send(AssistantUpdate::Delta {
+                        generation: self.turn.generation,
+                        text: visible.to_owned(),
                     });
                 }
             }
@@ -723,43 +997,108 @@ fn read_reply(live: &mut LiveProcess, turn: &Request, role: Role) -> Result<Repl
                 error,
             } => {
                 trace!("assistant.turn_done status={status}");
-                if status == "SUCCESS" {
-                    progress.flush(&mut streamed);
-                    let response = if role == Role::Action {
-                        activity::answer_only(&response)
-                    } else {
-                        response
-                    };
-                    let answer = if !response.trim().is_empty() {
-                        response.trim().to_owned()
-                    } else {
-                        streamed.trim().to_owned()
-                    };
-                    if role == Role::Search && used_tool && answer.starts_with(ACTION_PREFIX) {
-                        bail!(
-                            "Arama sonucundan işlem başlatılamaz. Lütfen isteğinizi ayrıca belirtin."
-                        );
+                if status != "SUCCESS" {
+                    if !error.trim().is_empty() {
+                        bail!("{error}");
                     }
-                    merge_sources(&mut sources, &mut seen_urls, extract_sources(&answer));
-                    if answer.is_empty() {
-                        bail!("Asistan boş yanıt döndürdü");
-                    }
-                    return Ok(Reply { answer, sources });
-                }
-                let detail = if !error.trim().is_empty() {
-                    error
-                } else {
-                    live.stderr
-                        .lock()
-                        .map(|s| s.trim().to_owned())
-                        .unwrap_or_default()
-                };
-                if detail.is_empty() {
                     bail!("Asistan yanıt veremedi ({status})");
                 }
-                bail!("{detail}");
+                self.progress.flush(&mut self.streamed);
+                let response = if self.role == Role::Action {
+                    activity::answer_only(&response)
+                } else {
+                    response
+                };
+                let full = if !response.trim().is_empty() {
+                    response
+                } else {
+                    std::mem::take(&mut self.streamed)
+                };
+                let (answer, cited) = match self.role {
+                    Role::Search => split_sources(&full),
+                    Role::Action => (full.as_str(), ""),
+                };
+                let answer = answer.trim().to_owned();
+                if self.role == Role::Search && self.used_tool && answer.starts_with(ACTION_PREFIX)
+                {
+                    bail!(
+                        "Arama sonucundan işlem başlatılamaz. Lütfen isteğinizi ayrıca belirtin."
+                    );
+                }
+                merge_sources(
+                    &mut self.sources,
+                    &mut self.seen_urls,
+                    extract_sources(cited),
+                );
+                merge_sources(
+                    &mut self.sources,
+                    &mut self.seen_urls,
+                    extract_sources(&answer),
+                );
+                if answer.is_empty() {
+                    bail!("Asistan boş yanıt döndürdü");
+                }
+                return Ok(Some(Reply {
+                    answer,
+                    sources: std::mem::take(&mut self.sources),
+                }));
             }
         }
+        Ok(None)
+    }
+}
+
+fn read_reply(live: &mut Pipes, turn: &Request, role: Role) -> Result<Reply> {
+    let mut builder = ReplyBuilder::new(turn, role);
+    let mut line = String::new();
+    loop {
+        live.read_line(&mut line)?;
+        turn.check_current()?;
+        let Some(item) = parse_stream_line(&line) else {
+            continue;
+        };
+        let item = match item {
+            StreamItem::Result {
+                status,
+                response,
+                error,
+            } if status != "SUCCESS" && error.trim().is_empty() => StreamItem::Result {
+                status,
+                response,
+                error: live.stderr(),
+            },
+            item => item,
+        };
+        if let Some(reply) = builder.push(item)? {
+            return Ok(reply);
+        }
+    }
+}
+
+/// Maps an ACP session update to the events shared with stream-json.
+fn parse_acp_update(update: &Value) -> Option<StreamItem> {
+    match update.get("sessionUpdate")?.as_str()? {
+        "agent_message_chunk" => {
+            let content = update.get("content")?;
+            if content.get("type").and_then(Value::as_str) != Some("text") {
+                return None;
+            }
+            let text = content.get("text")?.as_str()?;
+            (!text.is_empty()).then(|| StreamItem::TextDelta(text.to_owned()))
+        }
+        "tool_call" => {
+            let tool = update.get("name").and_then(Value::as_str).unwrap_or("");
+            let parameters = update
+                .get("rawInput")
+                .or_else(|| update.get("args"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Some(StreamItem::Activity(format_tool_activity(
+                tool,
+                Some(&json!({"parameters": parameters})),
+            )))
+        }
+        _ => None,
     }
 }
 
@@ -964,7 +1303,7 @@ pub fn format_error(raw: &str) -> String {
         return "Antigravity oturumu kapalı. Terminalde `agy login` çalıştırıp tekrar deneyin."
             .into();
     }
-    if lower.contains("invalid model selection") {
+    if lower.contains("invalid model selection") || lower.contains("unknown model id") {
         return "Seçili asistan modeli bu Antigravity hesabında kullanılamıyor. Ayarlardan başka bir model seçin.".into();
     }
     let first_line = raw
@@ -973,6 +1312,44 @@ pub fn format_error(raw: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("Asistan yanıt veremedi.");
     first_line.chars().take(220).collect()
+}
+
+/// Bash stand-in for `agy`. `acp` runs for each Hydrogen prompt with the
+/// JSON-RPC line in `$line` and the prompt count in `$turn`; it may call
+/// `say TEXT` and `tool NAME QUERY`. `operator` runs for each stream-json
+/// line sent to Neon, also in `$line`. Arguments and input go to `./log`.
+#[cfg(test)]
+pub(crate) fn mock_agy(acp: &str, operator: &str) -> String {
+    format!(
+        r#"#!/usr/bin/env bash
+set -eu
+echo "$*" >> log
+say() {{ printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"%s"}}}}}}}}\n' "$1"; }}
+tool() {{ printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{{"sessionUpdate":"tool_call","toolCallId":"t1","name":"%s","status":"in_progress","rawInput":{{"query":"%s"}}}}}}}}\n' "$1" "$2"; }}
+if [[ " $* " == *" acp "* ]]; then
+  turn=0
+  while IFS= read -r line; do
+    echo "$line" >> log
+    id=$(sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p' <<<"$line")
+    [[ -z "$id" ]] && continue
+    case "$line" in
+      *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+      *'"method":"session/new"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s1"}}}}\n' "$id" ;;
+      *'"method":"session/prompt"'*)
+        turn=$((turn + 1))
+        {acp}
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+      *) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+    esac
+  done
+  exit 0
+fi
+while IFS= read -r line; do
+  echo "$line" >> log
+  {operator}
+done
+"#
+    )
 }
 
 #[cfg(test)]
@@ -1053,19 +1430,10 @@ mod tests {
         let mock_bin = root.join("mock-agy.sh");
         std::fs::write(
             &mock_bin,
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-printf '{"event":"init","conversation_id":"conv-1","init":{"cwd":"%s","tools":["search_web"]}}\n' "$PWD"
-turn=0
-while IFS= read -r line; do
-  turn=$((turn + 1))
-  printf '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"search_web","tool_info":{"name":"search_web","parameters":{"query":"test sorgu"}}}}\n'
-  printf '{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"search_web","tool_info":{"output":"[1] [example.com](https://example.com/a)"}}}\n'
-  printf '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"agent_response","text_delta":"Tur %d: "}}\n' "$turn"
-  printf '{"event":"step_update","step_update":{"state":"DONE","step_type":"agent_response","text_delta":"tamam"}}\n'
-  printf '{"event":"result","result":{"status":"SUCCESS","response":"Tur %d: tamam"}}\n' "$turn"
-done
-"#,
+            mock_agy(
+                r#"tool search_web "test sorgu"; say "Tur $turn: "; say "tamam\nJW_SOURCES [example.com](https://example.com/a)""#,
+                "",
+            ),
         )
         .unwrap();
         let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
@@ -1074,10 +1442,15 @@ done
 
         let workspace = root.join("workspace");
         let (tx, rx) = mpsc::channel();
-        let assistant = Assistant::spawn_with(mock_bin, workspace.clone(), tx);
+        let assistant = Assistant::spawn_with(
+            mock_bin,
+            workspace.clone(),
+            Arc::new(|_| bail!("No screen")),
+            tx,
+        );
 
         // Turn 1
-        let g1 = assistant.ask("İlk soru".into(), "gemini-4-hydrogen", "low");
+        let g1 = assistant.ask("İlk soru".into(), None, "gemini-4-hydrogen", "low");
         let mut done1 = None;
         let mut saw_activity = false;
         while let Ok(update) = rx.recv_timeout(Duration::from_secs(3)) {
@@ -1105,7 +1478,7 @@ done
         assert_eq!(sources1[0].label, "example.com");
 
         // Follow-up reuses the same process (turn becomes 2).
-        let g2 = assistant.ask("İkinci soru".into(), "gemini-4-hydrogen", "low");
+        let g2 = assistant.ask("İkinci soru".into(), None, "gemini-4-hydrogen", "low");
         let mut answer2 = None;
         while let Ok(update) = rx.recv_timeout(Duration::from_secs(3)) {
             if let AssistantUpdate::Done {
@@ -1121,7 +1494,7 @@ done
 
         // Reset starts a fresh process (turn resets back to 1).
         assistant.reset();
-        let g3 = assistant.ask("Yeni sohbet".into(), "gemini-4-hydrogen", "low");
+        let g3 = assistant.ask("Yeni sohbet".into(), None, "gemini-4-hydrogen", "low");
         let mut answer3 = None;
         while let Ok(update) = rx.recv_timeout(Duration::from_secs(3)) {
             if let AssistantUpdate::Done {

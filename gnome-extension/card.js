@@ -1,10 +1,12 @@
 import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {highlightCode, languageName, parseAnswer, renderMarkdown} from './markdown.js';
 
 const PILL_WIDTH = 172;
 const PILL_HEIGHT = 48;
@@ -23,79 +25,119 @@ const BOTTOM_MIST_HEIGHT = 38;
 const BOTTOM_PAD = 22;
 const TURN_DIVIDER_PAD = 10;
 const TURN_DIVIDER_BORDER = 1;
+// Logical width of a screenshot thumbnail beside its question.
+export const SHOT_WIDTH = 64;
+const SHOT_FLIGHT_MS = 860;
 
 const now = () => GLib.get_monotonic_time() / 1e6;
 const clamp = x => Math.max(0, Math.min(x, 1));
 const mix = (a, b, t) => a + (b - a) * t;
+const IMAGE_MAX_WIDTH = 444;
+const IMAGE_MAX_HEIGHT = 300;
+const IMAGE_FILE = /\/just-whisper\/images\/[0-9a-f]{16}-(\d+)x(\d+)\.rgba$/;
+
+/** Wraps raw pixels in a Clutter content without decoding anything. */
+export function pixelContent(bytes, width, height, stride, hasAlpha = true) {
+    const content = St.ImageContent.new_with_preferred_size(width, height);
+    const format = hasAlpha ? Cogl.PixelFormat.RGBA_8888 : Cogl.PixelFormat.RGB_888;
+    const args = [bytes, format, width, height, stride];
+    try {
+        content.set_bytes(global.stage.context.get_backend().get_cogl_context(), ...args);
+    } catch {
+        // GNOME 48 takes no Cogl context.
+        content.set_bytes(...args);
+    }
+    return content;
+}
+
+function hostLabel(url) {
+    if (!/^https?:\/\//.test(url))
+        return GLib.path_get_basename(url.replace(/^file:\/\//, ''));
+    return url.replace(/^https?:\/\//, '').split(/[/?#]/)[0].replace(/^www\./, '');
+}
+
+function launch(uri) {
+    Gio.app_info_launch_default_for_uri(uri, global.create_app_launch_context(0, -1));
+}
+
+/**
+ * Opens a link or path from an answer. Programs and launchers are only
+ * shown in Files, never run, since the text came from a model.
+ */
+export function openTarget(target) {
+    try {
+        if (/^https?:\/\//.test(target)) {
+            launch(target);
+            return;
+        }
+        let file;
+        if (target.startsWith('file://'))
+            file = Gio.File.new_for_uri(target);
+        else if (target.startsWith('~/'))
+            file = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_home_dir(), target.slice(2)]));
+        else
+            file = Gio.File.new_for_path(target);
+        file.query_info_async('standard::type,standard::content-type,access::can-execute',
+            Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, null, (_file, result) => {
+                let info;
+                try {
+                    info = file.query_info_finish(result);
+                } catch {
+                    Main.notify('Dosya bulunamadı', target);
+                    return;
+                }
+                const type = info.get_file_type();
+                const contentType = info.get_content_type() ?? '';
+                const program = type === Gio.FileType.REGULAR &&
+                    (info.get_attribute_boolean('access::can-execute') ||
+                     contentType === 'application/x-desktop' ||
+                     /executable|sharedlib/.test(contentType));
+                try {
+                    if (program)
+                        revealFile(file);
+                    else
+                        launch(file.get_uri());
+                } catch (error) {
+                    logError(error, 'Just Whisper: could not open');
+                    Main.notify('Açılamadı', target);
+                }
+            });
+    } catch (error) {
+        logError(error, 'Just Whisper: could not open');
+    }
+}
+
+function revealFile(file) {
+    Gio.DBus.session.call('org.freedesktop.FileManager1', '/org/freedesktop/FileManager1',
+        'org.freedesktop.FileManager1', 'ShowItems', new GLib.Variant('(ass)', [[file.get_uri()], '']),
+        null, Gio.DBusCallFlags.NONE, -1, null, (bus, result) => {
+            try {
+                bus.call_finish(result);
+            } catch {
+                launch(file.get_parent()?.get_uri() ?? file.get_uri());
+            }
+        });
+}
+
+function setCursor(actor, pointer) {
+    // Clutter cursors on actors exist from GNOME 49.
+    if (typeof actor.set_cursor_type === 'function')
+        actor.set_cursor_type(pointer ? Clutter.CursorType.POINTER : Clutter.CursorType.DEFAULT);
+}
+
+function setMarkup(label, markup, fallback) {
+    try {
+        label.clutter_text.set_markup(markup);
+    } catch {
+        label.set_text(fallback);
+    }
+}
+
+const easeOutCubic = t => 1 - (1 - t) ** 3;
+const easeInOutCubic = t => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2);
 function smooth(a, b, x) {
     const t = clamp((x - a) / (b - a));
     return t * t * (3 - 2 * t);
-}
-
-function escapePango(text) {
-    return text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-}
-
-export function markdownToPango(raw) {
-    const lines = String(raw || '').split('\n');
-    const formatted = lines.map(line => {
-        let work = line;
-        let prefix = '';
-
-        const heading = work.match(/^\s*#{1,3}\s+(.*)$/);
-        if (heading)
-            return `<span weight="semibold" foreground="#ffffff">${formatInline(heading[1])}</span>`;
-
-        const bullet = work.match(/^\s*[-*•]\s+(.*)$/);
-        if (bullet) {
-            prefix = '<span foreground="#8ab4f8">•</span>  ';
-            work = bullet[1];
-        } else {
-            const ordered = work.match(/^\s*(\d+\.)\s+(.*)$/);
-            if (ordered) {
-                prefix = `<span foreground="#8ab4f8" weight="semibold">${escapePango(ordered[1])}</span>  `;
-                work = ordered[2];
-            }
-        }
-
-        return prefix + formatInline(work);
-    });
-    return formatted.join('\n');
-}
-
-function formatInline(text) {
-    const tokens = [];
-    let work = text.replace(/`([^`\n]+)`/g, (_m, code) => {
-        const idx = tokens.length;
-        tokens.push(`<span font_family="monospace" background="#1a202c" foreground="#bcd7ff"> ${escapePango(code)} </span>`);
-        return `\u0000CODE${idx}\u0000`;
-    });
-
-    work = work.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_m, label) => {
-        const idx = tokens.length;
-        tokens.push(`<span foreground="#9ac6ff">${escapePango(label)}</span>`);
-        return `\u0000LINK${idx}\u0000`;
-    });
-
-    work = escapePango(work);
-    work = work.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
-    work = work.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<i>$2</i>');
-
-    work = work.replace(/\u0000(?:CODE|LINK)(\d+)\u0000/g, (_m, i) => tokens[Number(i)] ?? '');
-    return work;
-}
-
-function splitAnswerBlocks(answer) {
-    const normalized = String(answer || '').replace(/\r\n/g, '\n').trim();
-    if (!normalized)
-        return [];
-    return normalized
-        .split(/\n{2,}/)
-        .map(part => part.trim())
-        .filter(Boolean);
 }
 
 // Sub-stepped damped spring (step <= 1/120s) for stability at any refresh rate.
@@ -228,6 +270,12 @@ export class AssistantCard {
         this._copyResetId = 0;
         this._turnViews = [];
         this._seenTurnIds = new Set();
+        // Screenshots by turn ID: {rect, content, thumbnail, landed}.
+        this._shots = new Map();
+        this._flights = new Set();
+        // Clutter's frame clock holds timelines weakly. Without a JS reference
+        // a garbage collection mid-flight would freeze the screenshot in place.
+        this._flightTimers = new Set();
         this._anchorTurnId = null;
         this._anchorPaintId = 0;
         this._topMistTarget = 0;
@@ -589,6 +637,7 @@ export class AssistantCard {
         this._accessTurn = state.tools_approved && !shouldBeCompactPill ? lastTurn?.id ?? null : null;
         this._accessBtn.visible = this._accessTurn !== null;
         this._accessOutline.visible = Boolean(state.tools_approved);
+        this._stateError = Boolean(state.error);
         const newlyAddedTurnId = this._syncTurns(turns, state.activity || '');
 
         if (state.error) {
@@ -701,6 +750,7 @@ export class AssistantCard {
     }
 
     _resetContent() {
+        this._clearShots();
         for (const view of this._turnViews)
             view.container.destroy();
         this._turnViews = [];
@@ -869,6 +919,7 @@ export class AssistantCard {
         // Remove evicted or cleared turns by ID.
         for (let i = this._turnViews.length - 1; i >= 0; i--) {
             if (!incomingIds.has(this._turnViews[i].id)) {
+                this._shots.delete(this._turnViews[i].id);
                 this._turnViews[i].container.destroy();
                 this._turnViews.splice(i, 1);
             }
@@ -898,7 +949,22 @@ export class AssistantCard {
                 questionLabel.clutter_text.line_wrap = true;
                 questionLabel.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
                 questionLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
-                container.add_child(questionLabel);
+
+                // Landing spot for a screenshot of the user's screen.
+                const shotFrame = new St.Widget({
+                    style_class: 'jw-shot',
+                    layout_manager: new Clutter.FixedLayout(),
+                    clip_to_allocation: true,
+                    visible: false,
+                    y_align: Clutter.ActorAlign.START,
+                });
+                const questionRow = new St.BoxLayout({
+                    x_expand: true,
+                    style: 'spacing: 10px;',
+                });
+                questionRow.add_child(shotFrame);
+                questionRow.add_child(questionLabel);
+                container.add_child(questionRow);
 
                 // In-turn activity placeholder directly under the question (never moves _scroll!).
                 const activityLabel = new St.Label({
@@ -940,6 +1006,8 @@ export class AssistantCard {
                     id,
                     container,
                     questionLabel,
+                    shotFrame,
+                    shot: null,
                     activityLabel,
                     answerBox,
                     sourcesBox,
@@ -974,6 +1042,14 @@ export class AssistantCard {
             if (view.questionLabel.text !== question)
                 view.questionLabel.set_text(question);
 
+            // Hold the spot open while the screenshot is on its way.
+            const shot = this._shots.get(id);
+            const awaitingShot = Boolean(turn.screen) && isLatest && !this._stateError
+                && (this._phase === 'thinking' || this._phase === 'streaming');
+            view.shotFrame.visible = Boolean(shot) || awaitingShot;
+            if (shot)
+                this._attachShot(view, shot);
+
             const hasAnswer = Boolean((turn.answer || '').trim());
             const showActivity = isLatest
                 && (this._phase === 'thinking' || (!hasAnswer && this._phase === 'streaming'))
@@ -989,37 +1065,240 @@ export class AssistantCard {
                 view.lastActivity = '';
             }
 
-            this._syncAnswerBlocks(view, turn.answer || '');
+            this._syncAnswerBlocks(view, turn.answer || '', Array.isArray(turn.images) ? turn.images : []);
             this._syncSources(view, Array.isArray(turn.sources) ? turn.sources : []);
         }
 
         return newlyAddedTurnId;
     }
 
-    _syncAnswerBlocks(view, answer) {
-        const blocks = splitAnswerBlocks(answer);
+    /** Actors that must not appear in a screenshot of the user's screen. */
+    captureActors() {
+        return [this._shell, this._absorbArea, ...this._flights];
+    }
 
-        if (blocks.length < view.blocks.length) {
-            view.answerBox.destroy_all_children();
-            view.blocks = [];
+    /**
+     * Flies a fresh screenshot from its monitor into the turn's thumbnail.
+     * `content` is the whole stage; `rect` is the captured monitor in stage
+     * coordinates.
+     */
+    flyScreenshot(turnId, content, rect) {
+        const shot = {rect, content, thumbnail: null, landed: false};
+        this._shots.set(turnId, shot);
+        const view = this._turnViews.find(v => v.id === turnId);
+        if (view) {
+            view.shotFrame.visible = true;
+            this._attachShot(view, shot);
         }
+
+        const flyer = new Clutter.Actor({
+            content,
+            reactive: false,
+            width: global.stage.width,
+            height: global.stage.height,
+        });
+        flyer.set_clip(rect.x, rect.y, rect.width, rect.height);
+        const flash = new St.Widget({
+            style_class: 'jw-shot-flash',
+            reactive: false,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            opacity: 110,
+        });
+        Main.uiGroup.add_child(flyer);
+        Main.uiGroup.add_child(flash);
+        this._flights.add(flyer);
+        this._flights.add(flash);
+        flash.ease({
+            opacity: 0,
+            duration: 320,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: () => {
+                this._flights.delete(flash);
+                flash.destroy();
+            },
+        });
+
+        const timeline = new Clutter.Timeline({actor: flyer, duration: SHOT_FLIGHT_MS});
+        const flight = {timeline, watchdog: 0};
+        this._flightTimers.add(flight);
+        const place = progress => {
+            const target = this._shotTarget(turnId, rect);
+            const fit = target.width / rect.width;
+            // Shrink early, travel smoothly: the shot lifts off, then glides in.
+            const size = mix(1, fit, easeOutCubic(progress));
+            const travel = easeInOutCubic(progress);
+            const x = mix(rect.x, target.x, travel);
+            const y = mix(rect.y, target.y + (target.height - rect.height * fit) / 2, travel);
+            flyer.set_scale(size, size);
+            flyer.set_position(x - rect.x * size, y - rect.y * size);
+        };
+        place(0);
+        timeline.connect('new-frame', () => place(timeline.get_progress()));
+        const land = () => {
+            if (!this._flightTimers.delete(flight))
+                return;
+            if (flight.watchdog)
+                GLib.source_remove(flight.watchdog);
+            timeline.stop();
+            this._flights.delete(flyer);
+            flyer.destroy();
+            shot.landed = true;
+            if (shot.thumbnail)
+                shot.content = null;
+            this._reattachShot(turnId, true);
+        };
+        timeline.connect('completed', land);
+        // Never leave a frozen screenshot on screen, even if frames stall.
+        flight.watchdog = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SHOT_FLIGHT_MS + 600, () => {
+            flight.watchdog = 0;
+            land();
+            return GLib.SOURCE_REMOVE;
+        });
+        timeline.start();
+    }
+
+    /** Swaps the stage-sized texture for a small one once it is encoded. */
+    setShotThumbnail(turnId, thumbnail) {
+        const shot = this._shots.get(turnId);
+        if (!shot)
+            return;
+        shot.thumbnail = thumbnail;
+        if (!shot.landed)
+            return;
+        shot.content = null;
+        this._reattachShot(turnId, false);
+    }
+
+    _reattachShot(turnId, pulse) {
+        const view = this._turnViews.find(v => v.id === turnId);
+        const shot = this._shots.get(turnId);
+        if (!view || !shot)
+            return;
+        view.shot = null;
+        view.shotFrame.visible = true;
+        this._attachShot(view, shot);
+        if (pulse)
+            this._pulseShot(view);
+    }
+
+    _attachShot(view, shot) {
+        if (!shot || view.shot === shot)
+            return;
+        view.shot = shot;
+        const frame = view.shotFrame;
+        const height = Math.max(1, Math.round(SHOT_WIDTH * shot.rect.height / shot.rect.width));
+        frame.set_style(`width: ${SHOT_WIDTH}px; height: ${height}px;`);
+        frame.destroy_all_children();
+
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const width = SHOT_WIDTH * scale;
+        const image = new Clutter.Actor({reactive: false, opacity: shot.landed ? 255 : 0});
+        if (shot.thumbnail) {
+            image.set_content(shot.thumbnail);
+            image.set_size(width, height * scale);
+        } else if (shot.content) {
+            // Show the captured monitor out of the full stage texture.
+            const fit = width / shot.rect.width;
+            image.set_content(shot.content);
+            image.set_size(global.stage.width, global.stage.height);
+            image.set_scale(fit, fit);
+            image.set_position(-shot.rect.x * fit, -shot.rect.y * fit);
+        }
+        frame.add_child(image);
+        frame.add_child(new St.Widget({
+            style_class: 'jw-shot-ring',
+            width,
+            height: height * scale,
+        }));
+    }
+
+    _pulseShot(view) {
+        const frame = view.shotFrame;
+        frame.set_pivot_point(0.5, 0.5);
+        frame.remove_all_transitions();
+        frame.set_scale(1.14, 1.14);
+        frame.ease({
+            scale_x: 1,
+            scale_y: 1,
+            duration: 260,
+            mode: Clutter.AnimationMode.EASE_OUT_BACK,
+        });
+    }
+
+    _shotTarget(turnId, rect) {
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        const view = this._turnViews.find(v => v.id === turnId);
+        const frame = view?.shotFrame;
+        if (frame?.visible && frame.mapped && this._contentAlpha > 0.5) {
+            const [x, y] = frame.get_transformed_position();
+            const [width, height] = frame.get_transformed_size();
+            if (width > 0 && height > 0)
+                return {x, y, width, height};
+        }
+        // The card is still opening. Aim at the top of the island.
+        const width = SHOT_WIDTH * scale;
+        const height = width * rect.height / rect.width;
+        if (this._shell.visible) {
+            const [x, y] = this._shell.get_transformed_position();
+            const [shellWidth, shellHeight] = this._shell.get_transformed_size();
+            return {
+                x: x + shellWidth / 2 - width / 2,
+                y: y + Math.min(shellHeight, PILL_HEIGHT * scale) / 2 - height / 2,
+                width,
+                height,
+            };
+        }
+        const monitor = Main.layoutManager.primaryMonitor ?? rect;
+        return {x: monitor.x + monitor.width / 2 - width / 2, y: monitor.y, width, height};
+    }
+
+    _clearShots() {
+        for (const flight of this._flightTimers) {
+            if (flight.watchdog)
+                GLib.source_remove(flight.watchdog);
+            flight.timeline.stop();
+        }
+        this._flightTimers.clear();
+        for (const actor of this._flights)
+            actor.destroy();
+        this._flights.clear();
+        this._shots.clear();
+    }
+
+    _syncAnswerBlocks(view, answer, images = []) {
+        const blocks = parseAnswer(answer);
+
+        // Rebuild from the first block whose kind changed, e.g. when a
+        // streamed "```" turns a paragraph into a code block.
+        let keep = Math.min(blocks.length, view.blocks.length);
+        for (let b = 0; b < keep; b++) {
+            if (view.blocks[b].kind !== blocks[b].kind) {
+                keep = b;
+                break;
+            }
+        }
+        for (const entry of view.blocks.splice(keep))
+            entry.actor.destroy();
 
         let newIndex = 0;
         for (let b = 0; b < blocks.length; b++) {
-            const raw = blocks[b];
+            const block = blocks[b];
             let entry = view.blocks[b];
             if (!entry) {
-                const label = new St.Label({
-                    x_expand: true,
-                    style: 'color: #ffffff; font-size: 13.5px;',
-                });
-                label.clutter_text.line_wrap = true;
-                label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
-                label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
-                label.opacity = 0;
-                label.translation_y = -7;
-                view.answerBox.add_child(label);
-                label.ease({
+                if (block.kind === 'code')
+                    entry = this._createCodeBlock();
+                else if (block.kind === 'image')
+                    entry = this._createImageBlock();
+                else
+                    entry = this._createTextBlock();
+                const actor = entry.actor;
+                actor.opacity = 0;
+                actor.translation_y = -7;
+                view.answerBox.add_child(actor);
+                actor.ease({
                     opacity: 255,
                     translation_y: 0,
                     delay: Math.min(newIndex, 4) * 35,
@@ -1027,19 +1306,245 @@ export class AssistantCard {
                     mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
                 });
                 newIndex++;
-                entry = {label, raw: ''};
                 view.blocks.push(entry);
             }
 
-            if (entry.raw !== raw) {
-                entry.raw = raw;
-                try {
-                    entry.label.clutter_text.set_markup(markdownToPango(raw));
-                } catch {
-                    entry.label.set_text(raw);
-                }
+            if (block.kind === 'image') {
+                this._updateImageBlock(entry, block, images.find(image => image.url === block.url));
+                continue;
+            }
+            if (entry.raw === block.raw && entry.lang === block.lang)
+                continue;
+            entry.raw = block.raw;
+            entry.lang = block.lang;
+            if (block.kind === 'code') {
+                entry.code = block.raw;
+                entry.langLabel.set_text(languageName(block.lang));
+                setMarkup(entry.label, highlightCode(block.raw, block.lang), block.raw);
+            } else {
+                const {markup, links} = renderMarkdown(block.raw);
+                entry.links = links;
+                setMarkup(entry.label, markup, block.raw);
             }
         }
+    }
+
+    _createTextBlock() {
+        const label = new St.Label({
+            x_expand: true,
+            style: 'color: #ffffff; font-size: 13.5px;',
+        });
+        label.clutter_text.line_wrap = true;
+        label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        const entry = {kind: 'text', actor: label, label, raw: '', links: []};
+
+        // Links and paths are spans of one label. Find the one under the pointer.
+        label.reactive = true;
+        label.connect('button-release-event', (_actor, event) => {
+            if (event.get_button() !== Clutter.BUTTON_PRIMARY)
+                return Clutter.EVENT_PROPAGATE;
+            const target = this._linkAt(entry, event);
+            if (!target)
+                return Clutter.EVENT_PROPAGATE;
+            openTarget(target);
+            return Clutter.EVENT_STOP;
+        });
+        label.connect('motion-event', (_actor, event) => {
+            setCursor(label, Boolean(this._linkAt(entry, event)));
+            return Clutter.EVENT_PROPAGATE;
+        });
+        label.connect('leave-event', () => {
+            setCursor(label, false);
+            return Clutter.EVENT_PROPAGATE;
+        });
+        return entry;
+    }
+
+    _linkAt(entry, event) {
+        if (!entry.links.length)
+            return null;
+        const text = entry.label.clutter_text;
+        const [x, y] = event.get_coords();
+        const [ok, localX, localY] = text.transform_stage_point(x, y);
+        if (!ok)
+            return null;
+        const layout = text.get_layout();
+        const [inside, index] = layout.xy_to_index(localX * Pango.SCALE, localY * Pango.SCALE);
+        if (!inside)
+            return null;
+        // Pango gives a UTF-8 byte offset. Links are found by their text.
+        const plain = text.get_text();
+        const bytes = new TextEncoder().encode(plain);
+        const position = new TextDecoder().decode(bytes.slice(0, index)).length;
+        for (const link of entry.links) {
+            for (let from = plain.indexOf(link.text); from >= 0;
+                from = plain.indexOf(link.text, from + link.text.length)) {
+                if (position >= from && position < from + link.text.length)
+                    return link.target;
+            }
+        }
+        return null;
+    }
+
+    _createImageBlock() {
+        const frame = new St.Widget({
+            style_class: 'jw-image-frame',
+            layout_manager: new Clutter.BinLayout(),
+            clip_to_allocation: true,
+        });
+        const picture = new Clutter.Actor({
+            x_expand: true,
+            y_expand: true,
+            content_gravity: Clutter.ContentGravity.RESIZE_ASPECT,
+        });
+        const status = new St.Label({
+            style_class: 'jw-image-status',
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        frame.add_child(picture);
+        frame.add_child(status);
+        const caption = new St.Label({style_class: 'jw-image-caption', x_expand: true});
+        caption.clutter_text.line_wrap = true;
+        caption.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        const box = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            style: 'spacing: 6px;',
+        });
+        box.add_child(frame);
+        box.add_child(caption);
+        const button = new St.Button({
+            style_class: 'jw-image',
+            reactive: true,
+            can_focus: false,
+            x_expand: false,
+            x_align: Clutter.ActorAlign.START,
+            child: box,
+        });
+        const entry = {
+            kind: 'image', actor: button, frame, picture, status, caption,
+            url: '', key: '', loadedPath: null, destroyed: false,
+        };
+        button.connect('clicked', () => entry.url && openTarget(entry.url));
+        button.connect('notify::hover', () => setCursor(button, button.hover && Boolean(entry.url)));
+        button.connect('destroy', () => {
+            entry.destroyed = true;
+        });
+        return entry;
+    }
+
+    _updateImageBlock(entry, block, image) {
+        const state = image?.state ?? 'loading';
+        const key = `${block.raw}|${state}|${image?.path ?? ''}`;
+        if (entry.key === key)
+            return;
+        entry.key = key;
+        entry.raw = block.raw;
+        entry.url = block.url;
+        const host = hostLabel(block.url);
+        entry.caption.set_text(block.alt ? `${block.alt}  ·  ${host}` : host);
+
+        if (state === 'ready' && image.path) {
+            let width = Math.min(IMAGE_MAX_WIDTH,
+                image.width / St.ThemeContext.get_for_stage(global.stage).scale_factor);
+            let height = width * image.height / image.width;
+            if (height > IMAGE_MAX_HEIGHT) {
+                height = IMAGE_MAX_HEIGHT;
+                width = height * image.width / image.height;
+            }
+            entry.frame.set_style(`width: ${Math.round(width)}px; height: ${Math.round(height)}px;`);
+            entry.status.visible = false;
+            this._loadImage(entry, image);
+            return;
+        }
+        entry.frame.set_style(`width: 260px; height: ${state === 'failed' ? 64 : 150}px;`);
+        entry.picture.set_content(null);
+        entry.loadedPath = null;
+        entry.status.visible = true;
+        entry.status.set_text(state === 'failed' ? 'Görsel açılamadı' : 'Görsel yükleniyor…');
+    }
+
+    _loadImage(entry, image) {
+        if (entry.loadedPath === image.path)
+            return;
+        const match = image.path.match(IMAGE_FILE);
+        if (!match || image.path.includes('/../') || Number(match[1]) !== image.width ||
+            Number(match[2]) !== image.height)
+            return;
+        entry.loadedPath = image.path;
+        const file = Gio.File.new_for_path(image.path);
+        file.load_contents_async(null, (_file, result) => {
+            if (entry.destroyed || entry.loadedPath !== image.path)
+                return;
+            try {
+                const [, bytes] = file.load_contents_finish(result);
+                if (bytes.length !== image.width * image.height * 4)
+                    throw new Error('Unexpected image size');
+                entry.picture.set_content(pixelContent(new GLib.Bytes(bytes),
+                    image.width, image.height, image.width * 4));
+                entry.picture.opacity = 0;
+                entry.picture.ease({
+                    opacity: 255,
+                    duration: 220,
+                    mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+                });
+            } catch (error) {
+                logError(error, 'Just Whisper: image');
+                entry.status.visible = true;
+                entry.status.set_text('Görsel açılamadı');
+            }
+        });
+    }
+
+    _createCodeBlock() {
+        const box = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            style_class: 'jw-code',
+            x_expand: true,
+        });
+        const header = new St.BoxLayout({style_class: 'jw-code-header', x_expand: true});
+        const langLabel = new St.Label({
+            style_class: 'jw-code-lang',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        const copy = new St.Button({
+            label: 'Kopyala',
+            style_class: 'jw-code-copy',
+            reactive: true,
+            can_focus: false,
+        });
+        header.add_child(langLabel);
+        header.add_child(copy);
+        box.add_child(header);
+
+        // Wrap long lines. A horizontal scroller would steal vertical scrolls
+        // from the card.
+        const label = new St.Label({style_class: 'jw-code-text', x_expand: true});
+        label.clutter_text.line_wrap = true;
+        label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        box.add_child(label);
+
+        const entry = {kind: 'code', actor: box, label, langLabel, raw: '', code: '', resetId: 0};
+        copy.connect('clicked', () => {
+            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, entry.code);
+            copy.set_label('Kopyalandı');
+            if (entry.resetId)
+                GLib.source_remove(entry.resetId);
+            entry.resetId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1400, () => {
+                entry.resetId = 0;
+                copy.set_label('Kopyala');
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        box.connect('destroy', () => {
+            if (entry.resetId)
+                GLib.source_remove(entry.resetId);
+            entry.resetId = 0;
+        });
+        return entry;
     }
 
     _syncSources(view, sources) {
@@ -1552,6 +2057,7 @@ export class AssistantCard {
     }
 
     destroy() {
+        this._clearShots();
         this._releaseAnchor();
         this._hideEdgeBarImmediate();
         if (this._copyResetId) {

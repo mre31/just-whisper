@@ -1,15 +1,68 @@
 import Clutter from 'gi://Clutter';
+import Cogl from 'gi://Cogl';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Animation, WIDTH, HEIGHT} from './animation.js';
-import {AssistantCard} from './card.js';
+import {AssistantCard, SHOT_WIDTH} from './card.js';
 
 const APP = 'io.github.justwhisper.App';
 const PATH = '/io/github/justwhisper/App';
 const IFACE = 'io.github.justwhisper.Overlay';
+const SCREEN_PATH = '/io/github/justwhisper/Screen';
+const SCREEN_IFACE = 'io.github.justwhisper.Screen';
+const SCREEN_XML = `<node>
+    <interface name="${SCREEN_IFACE}">
+        <method name="Capture">
+            <arg type="t" name="turn" direction="in"/>
+            <arg type="ay" name="image" direction="out"/>
+            <arg type="s" name="mime" direction="out"/>
+        </method>
+    </interface>
+</node>`;
+// Enough for small UI text, and well inside AGY's per-request media limit.
+const MAX_SHOT_EDGE = 2560;
 const now = () => GLib.get_monotonic_time() / 1e6;
+
+Gio._promisify(Shell.Screenshot.prototype, 'screenshot_stage_to_content');
+Gio._promisify(Shell.Screenshot, 'composite_to_stream');
+
+function imageContent(pixbuf) {
+    const content = St.ImageContent.new_with_preferred_size(pixbuf.width, pixbuf.height);
+    const format = pixbuf.has_alpha ? Cogl.PixelFormat.RGBA_8888 : Cogl.PixelFormat.RGB_888;
+    const args = [pixbuf.read_pixel_bytes(), format, pixbuf.width, pixbuf.height, pixbuf.rowstride];
+    try {
+        content.set_bytes(global.stage.context.get_backend().get_cogl_context(), ...args);
+    } catch {
+        // GNOME 48 takes no Cogl context.
+        content.set_bytes(...args);
+    }
+    return content;
+}
+
+function encode(pixbuf, png) {
+    const edge = Math.max(pixbuf.width, pixbuf.height);
+    const fit = edge > MAX_SHOT_EDGE ? MAX_SHOT_EDGE / edge : 1;
+    try {
+        // GdkPixbuf 2.44 (glycin) writes a pixbuf with alpha as a greyscale
+        // JPEG. Flatten onto an opaque RGB pixbuf while scaling.
+        const width = Math.max(1, Math.round(pixbuf.width * fit));
+        const height = Math.max(1, Math.round(pixbuf.height * fit));
+        const flat = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, false, 8, width, height);
+        flat.fill(0x000000ff);
+        pixbuf.composite(flat, 0, 0, width, height, 0, 0, width / pixbuf.width,
+            height / pixbuf.height, GdkPixbuf.InterpType.BILINEAR, 255);
+        const [ok, data] = flat.save_to_bufferv('jpeg', ['quality'], ['88']);
+        if (ok && data?.length)
+            return [new GLib.Bytes(data), 'image/jpeg'];
+    } catch (error) {
+        logError(error, 'Just Whisper: JPEG encoding failed');
+    }
+    return [png, 'image/png'];
+}
 
 export default class Overlay {
     enable(cardState = null) {
@@ -40,6 +93,20 @@ export default class Overlay {
 
         if (cardState)
             this._card.update(cardState);
+
+        // The loader enables a reloaded overlay before it disables the old
+        // one. Export once the old object has left the bus.
+        this._screen = Gio.DBusExportedObject.wrapJSObject(SCREEN_XML, this);
+        this._exportId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._exportId = 0;
+            try {
+                this._screen.export(Gio.DBus.session, SCREEN_PATH);
+                this._exported = true;
+            } catch (error) {
+                logError(error, 'Just Whisper: screen service unavailable');
+            }
+            return GLib.SOURCE_REMOVE;
+        });
 
         this._words = Gio.DBus.session.signal_subscribe(
             APP, IFACE, 'Words', PATH, null, Gio.DBusSignalFlags.NONE,
@@ -108,11 +175,83 @@ export default class Overlay {
                 }
             });
         this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, APP,
-            Gio.BusNameWatcherFlags.NONE, () => {}, () => {
+            Gio.BusNameWatcherFlags.NONE, (_connection, _name, owner) => {
+                this._appOwner = owner;
+            }, () => {
+                this._appOwner = null;
                 this._animation.update('hidden');
                 this.cardState = null;
                 this._card.hideImmediate();
             });
+    }
+
+    // Screenshots are served only to the running app, and every capture
+    // flies visibly into the card, so the user always sees one being taken.
+    async CaptureAsync([turn], invocation) {
+        if (!this._appOwner || invocation.get_sender() !== this._appOwner) {
+            invocation.return_dbus_error(`${SCREEN_IFACE}.AccessDenied`,
+                'Only Just Whisper can request a screenshot');
+            return;
+        }
+        if (this._capturing) {
+            invocation.return_dbus_error(`${SCREEN_IFACE}.Busy`,
+                'A screenshot is already being taken');
+            return;
+        }
+        this._capturing = true;
+        try {
+            const [bytes, mime] = await this._capture(Number(turn));
+            invocation.return_value(GLib.Variant.new_tuple([
+                GLib.Variant.new_from_bytes(new GLib.VariantType('ay'), bytes, true),
+                GLib.Variant.new_string(mime),
+            ]));
+        } catch (error) {
+            invocation.return_dbus_error(`${SCREEN_IFACE}.Failed`, String(error?.message ?? error));
+        } finally {
+            this._capturing = false;
+        }
+    }
+
+    async _capture(turn) {
+        const display = global.display;
+        let index = display.focus_window?.get_monitor() ?? -1;
+        if (index < 0)
+            index = display.get_current_monitor();
+        const monitor = Main.layoutManager.monitors[index] ?? Main.layoutManager.primaryMonitor;
+        if (!monitor)
+            throw new Error('No monitor to capture');
+        const rect = {x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height};
+
+        // The stage is painted synchronously during this call. Leave our own
+        // pill and card out of it without touching their animations or hover.
+        const shooter = new Shell.Screenshot();
+        const ours = [this._area, ...this._card.captureActors()].filter(Boolean);
+        ours.forEach(actor => actor.set_opacity_override(0));
+        let pending;
+        try {
+            pending = shooter.screenshot_stage_to_content();
+        } finally {
+            ours.forEach(actor => actor.set_opacity_override(-1));
+        }
+        const [content, scale] = await pending;
+        this._card.flyScreenshot(turn, content, rect);
+
+        const stream = Gio.MemoryOutputStream.new_resizable();
+        const pixbuf = await Shell.Screenshot.composite_to_stream(content.get_texture(),
+            rect.x * scale, rect.y * scale, rect.width * scale, rect.height * scale,
+            scale, null, 0, 0, 1, stream);
+        stream.close(null);
+
+        try {
+            const ui = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+            const width = Math.max(1, Math.round(SHOT_WIDTH * ui * 2));
+            const height = Math.max(1, Math.round(width * pixbuf.height / pixbuf.width));
+            this._card.setShotThumbnail(turn,
+                imageContent(pixbuf.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)));
+        } catch (error) {
+            logError(error, 'Just Whisper: screenshot thumbnail failed');
+        }
+        return encode(pixbuf, stream.steal_as_bytes());
     }
 
     _position() {
@@ -161,6 +300,13 @@ export default class Overlay {
     }
 
     disable() {
+        if (this._exportId)
+            GLib.source_remove(this._exportId);
+        this._exportId = 0;
+        if (this._exported)
+            this._screen.unexport();
+        this._exported = false;
+        this._screen = null;
         // Also handles a partially initialized replacement if enable() failed.
         for (const id of [this._assistantCard, this._words, this._subscription]) {
             if (id)
