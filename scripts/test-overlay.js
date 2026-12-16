@@ -133,6 +133,18 @@ animation.update('hidden');
 animation.words(2, 0, ['late']);
 advance(100);
 check(animation.carousel.items.length === 0, 'Late transcript reopened hidden pill');
+animation.update('assistant-recording', Array(21).fill(0.75));
+advance(55);
+check(animation.assistant && animation.state === 'recording', 'Assistant recording did not activate');
+check(pixel(60, 40)[2] > pixel(60, 40)[0], 'Assistant waveform should carry cool blue tint');
+animation.update('assistant-processing');
+advance(35);
+check(animation.assistant && animation.state === 'processing', 'Assistant processing lost mode');
+animation.update('recording', Array(21).fill(0.75));
+advance(30);
+check(!animation.assistant, 'Normal dictation did not clear assistant tint');
+animation.update('hidden');
+advance(100);
 cr.$dispose();
 
 // With GDK_SCALE=2 and XWayland, exercise the actual GTK popup surface.

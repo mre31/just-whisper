@@ -1,0 +1,105 @@
+.jw-card-shell {
+    background-color: #000000;
+    border-radius: 24px;
+    border: none;
+    box-shadow: none;
+}
+
+.jw-card-scroll {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+.jw-card-scroll StScrollBar {
+    width: 0;
+    min-width: 0;
+    opacity: 0;
+}
+
+.jw-hover-btn {
+    color: rgba(255, 255, 255, 0.84);
+    background-color: rgba(24, 24, 28, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 11px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    transition-duration: 120ms;
+}
+
+.jw-hover-btn:hover {
+    color: #ffffff;
+    background-color: rgba(46, 48, 56, 0.96);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+
+.jw-hover-btn:active {
+    background-color: rgba(64, 68, 78, 0.98);
+}
+
+.jw-close-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 12px;
+    padding: 0;
+}
+
+.jw-source-chip {
+    color: #9ac6ff;
+    background-color: rgba(138, 180, 248, 0.12);
+    border: 1px solid rgba(138, 180, 248, 0.18);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    transition-duration: 120ms;
+}
+
+.jw-source-chip:hover {
+    color: #cde1ff;
+    background-color: rgba(138, 180, 248, 0.22);
+    border-color: rgba(138, 180, 248, 0.34);
+}
+
+.jw-approval-bar {
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 8px 0 12px;
+    spacing: 8px;
+    color: #c2c6cf;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.jw-decision {
+    border-radius: 15px;
+    padding: 6px 14px;
+    font-weight: 600;
+    background-color: #28282d;
+    color: #f3f3f5;
+    transition-duration: 100ms;
+}
+
+.jw-decision:hover { background-color: #414149; }
+.jw-decision:active { background-color: #19191d; }
+.jw-allow { background-color: #9ac6ff; color: #071930; }
+.jw-allow:hover { background-color: #c6dfff; }
+.jw-allow:active { background-color: #75acf1; }
+
+.jw-access-outline {
+    border: 1px solid rgba(255, 66, 66, 0.82);
+    border-radius: 24px;
+    background-color: transparent;
+}
+
+.jw-access-key {
+    width: 24px;
+    height: 24px;
+    border-radius: 12px;
+    background-color: #33281a;
+    color: #f4c178;
+    transition-duration: 100ms;
+}
+
+.jw-access-key:hover { background-color: #47351e; color: #ffda9b; }
+.jw-access-key:active { background-color: #2b2115; }
