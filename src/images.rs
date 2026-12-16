@@ -12,7 +12,7 @@ use std::{
     io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -44,6 +44,17 @@ pub struct CardImage {
     pub path: Option<String>,
     pub width: i32,
     pub height: i32,
+}
+
+/// Whether a discarded fetch's cache file may still be needed. Fetches of one
+/// image share a file, and a pending fetch may be about to show it, so a
+/// stale result keeps its file while any image still loads or shows it.
+/// `clear` removes whatever is left when the chat closes.
+pub fn in_use<'a>(images: impl IntoIterator<Item = &'a CardImage>, path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    images.into_iter().any(|image| {
+        image.state == ImageState::Loading || image.path.as_deref() == Some(path.as_ref())
+    })
 }
 
 impl CardImage {
@@ -625,6 +636,21 @@ mod tests {
         assert!(fetch(svg.to_str().unwrap()).is_err());
         let _ = fs::remove_file(pixels.path);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_results_keep_files_that_current_images_need() {
+        let path = Path::new("/cache/just-whisper/images/0123456789abcdef-2x2.rgba");
+        let mut shown = CardImage::loading("https://a.example/k.jpg".into());
+        assert!(in_use([&shown], path));
+        shown.resolve(Ok(Pixels {
+            path: path.to_owned(),
+            width: 2,
+            height: 2,
+        }));
+        assert!(in_use([&shown], path));
+        assert!(!in_use([&shown], Path::new("/cache/other.rgba")));
+        assert!(!in_use([], path));
     }
 
     #[test]

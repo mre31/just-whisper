@@ -754,7 +754,10 @@ fn spawn_with_timing(
                     }
                     // The chat closed or the turn scrolled away meanwhile.
                     None => {
-                        if let Ok(pixels) = result {
+                        let current = assistant_card.turns.iter().flat_map(|turn| &turn.images);
+                        if let Ok(pixels) = result
+                            && !images::in_use(current, &pixels.path)
+                        {
                             let _ = std::fs::remove_file(pixels.path);
                         }
                     }
