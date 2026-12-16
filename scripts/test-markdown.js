@@ -104,4 +104,12 @@ check(one.start < two.start && plain.lastIndexOf('burada', plain.indexOf('değil
     'Second label opens its own target');
 check(!twice.links.some(l => plain.indexOf('burada değil') >= l.start &&
     plain.indexOf('burada değil') < l.end), 'Unlinked repeat of a label stays plain');
+// Inline code inside a link label renders as code and stays one link.
+const coded = renderMarkdown('Bkz. [`foo()`](https://example.com/foo) ve [`a` ile `b`](https://e.com).');
+valid(coded.markup, 'Code inside link labels');
+check(!coded.markup.includes('\u0000'), `Unexpanded token: ${JSON.stringify(coded.markup)}`);
+const [, , codedPlain] = Pango.parse_markup(coded.markup, -1, '\0');
+const foo = coded.links.find(l => l.target === 'https://example.com/foo');
+check(foo.text === 'foo()' && codedPlain.slice(foo.start, foo.end).includes('foo()'),
+    `Code link span: ${JSON.stringify(foo)} in "${codedPlain}"`);
 console.log('Markdown OK');

@@ -102,27 +102,35 @@ function trimTrailing(text) {
 
 function formatInline(text, links = []) {
     const tokens = [];
-    const hold = (markup, link = null) => {
+    // Source text of each token, so a link label can name what it shows.
+    const sources = [];
+    const TOKEN = /\u0000T(\d+)\u0000/g;
+    const source = text => text.replace(TOKEN, (_m, i) => sources[Number(i)] ?? '');
+    const hold = (markup, link = null, raw = '') => {
         if (link) {
             links.push(link);
             markup = `${LINK_OPEN}${links.length - 1}${LINK_MID}${markup}${LINK_CLOSE}`;
         }
         tokens.push(markup);
+        sources.push(raw);
         return `\u0000T${tokens.length - 1}\u0000`;
     };
 
     let work = text.replace(/`([^`\n]+)`/g, (_m, code) => {
         if (isPath(code)) {
             return hold(`<span font_family="monospace" background="#1a202c" foreground="${LINK_COLOR}" underline="single"> ${escapePango(code)} </span>`,
-                {text: code, target: code.trim()});
+                {text: code, target: code.trim()}, code);
         }
-        return hold(`<span font_family="monospace" background="#1a202c" foreground="#bcd7ff"> ${escapePango(code)} </span>`);
+        return hold(`<span font_family="monospace" background="#1a202c" foreground="#bcd7ff"> ${escapePango(code)} </span>`,
+            null, code);
     });
 
     work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, target) => {
         if (!isTarget(target))
             return match;
-        return hold(`<span foreground="${LINK_COLOR}">${escapePango(label)}</span>`, {text: label, target});
+        // The label may hold inline code tokens. They expand below.
+        return hold(`<span foreground="${LINK_COLOR}">${escapePango(label)}</span>`,
+            {text: source(label), target}, source(label));
     });
 
     // Bare web addresses and absolute paths.
@@ -142,7 +150,11 @@ function formatInline(text, links = []) {
     work = work.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
     work = work.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<i>$2</i>');
 
-    return work.replace(/\u0000T(\d+)\u0000/g, (_m, i) => tokens[Number(i)] ?? '');
+    // Tokens nest (inline code inside a link label), so expand until none
+    // remain. Each pass resolves one level and tokens never contain themselves.
+    for (let depth = 0; depth <= tokens.length && work.includes('\u0000T'); depth++)
+        work = work.replace(TOKEN, (_m, i) => tokens[Number(i)] ?? '');
+    return work;
 }
 
 const IMAGE_LINE = /^\s*!\[([^\]]*)\]\((\S+?)\)\s*$/;
