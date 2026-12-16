@@ -1,6 +1,6 @@
 use crate::{
     config::{self, AsrBackend},
-    qwen,
+    gemini, qwen,
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -69,6 +69,13 @@ pub const MODELS: &[ModelSpec] = &[
         sha256: "",
         backend: AsrBackend::Qwen3,
     },
+    ModelSpec {
+        id: gemini::MODEL,
+        title: "Gemini Transcribe Live 1 · Bulut",
+        bytes: 0,
+        sha256: "",
+        backend: AsrBackend::Gemini,
+    },
 ];
 
 impl ModelSpec {
@@ -76,6 +83,7 @@ impl ModelSpec {
         match self.backend {
             AsrBackend::Whisper => config::data_dir().join(format!("models/ggml-{}.bin", self.id)),
             AsrBackend::Qwen3 => qwen::model_path(),
+            AsrBackend::Gemini => self.id.into(),
         }
     }
 }
@@ -90,6 +98,7 @@ pub fn prepare(
     cancel: &AtomicBool,
     progress: impl Fn(Progress),
 ) -> Result<PathBuf> {
+    anyhow::ensure!(spec.backend != AsrBackend::Gemini, "Gemini indirilmez");
     let path = spec.path();
     std::fs::create_dir_all(path.parent().unwrap())?;
     if cancel.load(Ordering::SeqCst) {

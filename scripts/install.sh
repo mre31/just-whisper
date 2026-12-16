@@ -27,7 +27,7 @@ while IFS= read -r LINE; do
 done < data/io.github.justwhisper.App.desktop > "$DESKTOP"
 EXTENSION="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/just-whisper@local"
 mkdir -p "$EXTENSION"
-install -m644 gnome-extension/{extension.js,metadata.json} "$EXTENSION/"
+install -m644 gnome-extension/{extension.js,animation.js,metadata.json} "$EXTENSION/"
 if command -v update-desktop-database >/dev/null; then
     update-desktop-database "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 fi

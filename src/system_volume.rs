@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::process::{Command, Output};
+use std::{process::Output, time::Duration};
 
 const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 
@@ -49,7 +49,6 @@ impl SystemVolume {
             ),
         };
         if let Err(error) = result {
-            let _ = snapshot.restore();
             return Err(error).context("Sistem sesi kısılamadı");
         }
         Ok(Some(snapshot))
@@ -132,9 +131,7 @@ impl Drop for SystemVolume {
 }
 
 fn command(program: &str, args: &[&str]) -> Result<Output> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
+    let output = crate::process::bounded(program, args, None, Duration::from_millis(500))
         .with_context(|| format!("{program} çalıştırılamadı"))?;
     if !output.status.success() {
         bail!(
@@ -143,4 +140,28 @@ fn command(program: &str, args: &[&str]) -> Result<Output> {
         );
     }
     Ok(output)
+}
+
+/// Keep volume changes in order without blocking microphone start or release.
+pub fn worker(
+    events: std::sync::mpsc::Sender<crate::engine::Event>,
+) -> std::sync::mpsc::Sender<(u64, u8)> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut guard = None;
+        for (id, percent) in receive {
+            drop(guard.take());
+            crate::diagnostics::set_take(id);
+            match SystemVolume::duck(percent) {
+                Ok(volume) => guard = volume,
+                Err(error) => {
+                    trace!("volume.failed");
+                    let _ = events.send(crate::engine::Event::Status(format!(
+                        "Sistem sesi ayarlanamadı: {error:#}"
+                    )));
+                }
+            }
+        }
+    });
+    send
 }

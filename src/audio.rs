@@ -40,20 +40,27 @@ impl Decoder {
     fn push(&mut self, bytes: &[u8]) -> Vec<f32> {
         self.pending.extend_from_slice(bytes);
         let count = self.pending.len() / 4 * 4;
-        let decoded = self.pending[..count]
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .map(|v| {
-                if v.is_finite() {
-                    v.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-            .collect();
+        let decoded = decode_pcm(&self.pending[..count]);
         self.pending.drain(..count);
         decoded
     }
+}
+
+/// Decode complete mono f32le samples from either FFmpeg input.
+pub fn decode_pcm(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| {
+            let sample = f32::from_le_bytes(bytes);
+            if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
 impl Capture {
@@ -91,12 +98,17 @@ impl Capture {
             .stderr(Stdio::inherit())
             .spawn()
             .context("Mikrofon kaydı başlatılamadı. ffmpeg kurulu mu?")?;
+        let started = std::time::Instant::now();
+        let id = crate::diagnostics::take();
+        trace!("mic.open pid={}", child.id());
         let mut pipe = child.stdout.take().unwrap();
         let buffer = Arc::new(Mutex::new(AudioBuffer::default()));
         let output = buffer.clone();
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let reader = thread::spawn(move || {
+            crate::diagnostics::set_take(id);
+            let mut progress = 0;
             let mut bytes = [0u8; 2048];
             let mut decoder = Decoder::default();
             let mut planner = FftPlanner::new();
@@ -114,6 +126,14 @@ impl Capture {
                 let mut data = output.lock().unwrap();
                 let remaining = CAPTURE_RATE * MAX_SECONDS - data.samples.len();
                 data.samples.extend(samples.into_iter().take(remaining));
+                if data.samples.len() >= progress {
+                    trace!(
+                        "mic.data elapsed_ms={} audio_ms={}",
+                        started.elapsed().as_millis(),
+                        data.samples.len() / 48
+                    );
+                    progress = data.samples.len() + 5 * CAPTURE_RATE;
+                }
                 if data.samples.len() >= LEVEL_WINDOW {
                     let mut spectrum: Vec<_> = data.samples[data.samples.len() - LEVEL_WINDOW..]
                         .iter()
@@ -148,6 +168,13 @@ impl Capture {
             }
             let mut data = output.lock().unwrap();
             data.finished = true;
+            trace!(
+                "mic.eof requested={} limit={} audio_ms={} read_error={}",
+                stop.load(Ordering::SeqCst),
+                data.samples.len() == CAPTURE_RATE * MAX_SECONDS,
+                data.samples.len() / 48,
+                data.error.is_some()
+            );
             if !stop.load(Ordering::SeqCst)
                 && data.samples.len() < CAPTURE_RATE * MAX_SECONDS
                 && data.error.is_none()
@@ -175,22 +202,43 @@ impl Capture {
         Ok(std::mem::take(&mut data.samples))
     }
 
-    fn stop(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
+    pub fn request_stop(&mut self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        trace!("mic.stop");
         // SIGINT lets ffmpeg flush the last PCM packet before its pipe closes.
         // Do not signal a PID after it has been reaped and potentially reused.
         if matches!(self.child.try_wait(), Ok(None)) {
             unsafe {
                 libc::kill(self.child.id() as libc::pid_t, libc::SIGINT);
             }
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.reader.is_none() {
+            return;
+        }
+        self.request_stop();
+        let started = std::time::Instant::now();
+        if matches!(self.child.try_wait(), Ok(None)) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline
             {
                 thread::sleep(std::time::Duration::from_millis(10));
             }
-            let _ = self.child.kill();
+            if matches!(self.child.try_wait(), Ok(None)) {
+                trace!("mic.force_stop");
+                let _ = self.child.kill();
+            }
         }
-        let _ = self.child.wait();
+        let status = self.child.wait();
+        trace!(
+            "mic.closed elapsed_ms={} code={:?}",
+            started.elapsed().as_millis(),
+            status.ok().and_then(|s| s.code())
+        );
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

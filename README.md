@@ -1,8 +1,8 @@
 # Just Whisper
 
-Rust + GTK4 ile GNOME Wayland üzerinde basılı tutarak konuşmayı metne çevirir. Whisper modellerini `whisper-rs` / `whisper.cpp`, Qwen3-ASR 1.7B modelini ayrı bir yerel Python süreciyle çalıştırır. Ses bilgisayardan çıkmaz, API anahtarı gerekmez.
+Rust + GTK4 ile GNOME Wayland üzerinde basılı tutarak konuşmayı metne çevirir. Whisper modellerini `whisper-rs` / `whisper.cpp`, Qwen3-ASR 1.7B modelini ayrı bir yerel Python süreciyle çalıştırır. Bu yerel modellerde ses bilgisayardan çıkmaz ve API anahtarı gerekmez. İsteğe bağlı **Gemini Transcribe Live 1** ise sesi kayıt sırasında Google’a gönderir.
 
-Global kısayola basınca mikrofon kaydı başlar. Siyah pill üzerinde beyaz frekans çubukları sesi gösterir. Tuşu bırakınca pill yuvarlağa daralır ve dönen işleme animasyonu görünür. Sonuç panoya konur, `ydotool` aktif alana yapıştırır. Bu yöntem Türkçe karakterleri klavye düzeninden bağımsız aktarır. Panonun mevcut içeriği sonuçla değiştirilir.
+Global kısayola basınca mikrofon kaydı başlar. Saatin altından kopan siyah damla genişleyerek kapsüle dönüşür. Beyaz çubuklar ses seviyelerini gösterir. Tuşu bırakınca kapsül daralır ve dönen halka görünür. Sonuç panoya konur, `ydotool` aktif alana yapıştırır. Bu yöntem Türkçe karakterleri klavye düzeninden bağımsız aktarır. Panonun mevcut içeriği sonuçla değiştirilir.
 
 ## Gereksinimler
 
@@ -10,7 +10,7 @@ Global kısayola basınca mikrofon kaydı başlar. Siyah pill üzerinde beyaz fr
 - GTK4 4.12+ geliştirme dosyaları.
 - Vulkan geliştirme dosyaları, `glslc` ve ekran kartının Vulkan sürücüsü.
 - `ffmpeg`, PulseAudio/PipeWire Pulse sunucusu, `curl`, `wl-copy`, `ydotool` ve çalışan `ydotoold`.
-- GNOME 48–50. Masaüstü kısayolu için `xdg-desktop-portal-gnome`; sağ AltGr için `/dev/input` okuma erişimi.
+- GNOME 48–51. Masaüstü kısayolu için `xdg-desktop-portal-gnome`; sağ AltGr için `/dev/input` okuma erişimi.
 - GNOME overlay için birlikte gelen Shell eklentisi.
 
 Fedora:
@@ -37,11 +37,11 @@ bash scripts/install.sh
 ~/.local/bin/just-whisper
 ```
 
-Ayarlar sol menüde Dikte, Konuşma modeli, Ses, Performans, Uygulama ve Hakkında sayfalarına ayrılır. Arama alanı ayar adlarıyla ilgili sayfayı bulur. Sayfalar arasında geçiş, kaydedilmemiş değişiklikleri korur. Alttaki "Ayarları kaydet" düğmesi davranış, dil ve performans ayarlarını birlikte uygular. Model seçimi otomatik uygulanır. Kayıt durumu ve test düğmesi sol menünün altında kalır.
+Ayarlar sol menüde Dikte, Konuşma modeli, Ses, Performans, Uygulama ve Hakkında sayfalarına ayrılır. Arama alanı ayar adlarıyla ilgili sayfayı bulur. Sayfalar arasında geçiş, kaydedilmemiş değişiklikleri korur. Alttaki "Ayarları kaydet" düğmesi davranış, dil ve performans ayarlarını birlikte uygular. Yerel model seçimi otomatik uygulanır. Gemini için ayrıca "Etkinleştir" düğmesine basın. Kayıt durumu ve test düğmesi sol menünün altında kalır.
 
-Arayüzde Whisper Tiny, Base, Small, Medium, Large v3, Large v3 Turbo ve Qwen3-ASR 1.7B seçilebilir. İndirme ilerlemesi gösterilir; "Durdur" ile durdurulan indirme, aynı modeli tekrar seçince kaldığı yerden devam eder. Varsayılan çok dilli `base`, varsayılan dil Türkçedir. Large v3 yaklaşık 3,1 GB, Turbo yaklaşık 1,6 GB indirme gerektirir. Nicemlenmiş bir whisper.cpp GGML modelini dosya seçiciyle de açabilirsiniz. `.en` modelleri Türkçe için uygun değildir.
+Arayüzde Whisper Tiny, Base, Small, Medium, Large v3, Large v3 Turbo, Qwen3-ASR 1.7B ve Gemini Transcribe Live 1 seçilebilir. İndirme ilerlemesi gösterilir; "Durdur" ile durdurulan indirme, aynı modeli tekrar seçince kaldığı yerden devam eder. Varsayılan çok dilli `base`, varsayılan dil Türkçedir. Large v3 yaklaşık 3,1 GB, Turbo yaklaşık 1,6 GB indirme gerektirir. Nicemlenmiş bir whisper.cpp GGML modelini dosya seçiciyle de açabilirsiniz. `.en` modelleri Türkçe için uygun değildir.
 
-Model listesi açılışta kayıtlı modeli gösterir. Listeden seçtiğiniz model eksikse otomatik indirilir; hazır olunca etkinleşir ve seçim kaydedilir. Model için dosya yolu seçmeye veya "Ayarları kaydet" düğmesine basmaya gerek yoktur. Kayıt/işleme sürüyorsa geçiş bittikten sonra yapılır. İndirme başarısız olur veya durdurulursa önceki model seçili ve etkin kalır; "Tekrar dene" başarısız indirmeyi sürdürür. "Etkin model" satırı kullanılan modeli gösterir. Özel GGML dosyaları listede "Özel Whisper dosyası…" seçilerek açılır; dosya seçimi otomatik uygulanır, elle girilen yolu Enter ile uygulayabilirsiniz.
+Model listesi açılışta kayıtlı modeli gösterir. Listeden seçtiğiniz yerel model eksikse otomatik indirilir; hazır olunca etkinleşir ve seçim kaydedilir. Model için dosya yolu seçmeye veya "Ayarları kaydet" düğmesine basmaya gerek yoktur. Kayıt/işleme sürüyorsa geçiş bittikten sonra yapılır. İndirme başarısız olur veya durdurulursa önceki model seçili ve etkin kalır; "Tekrar dene" başarısız indirmeyi sürdürür. "Etkin model" satırı kullanılan modeli gösterir. Özel GGML dosyaları listede "Özel Whisper dosyası…" seçilerek açılır; dosya seçimi otomatik uygulanır, elle girilen yolu Enter ile uygulayabilirsiniz.
 
 İlk kurulum masaüstü girişini oluşturur; portal bu uygulama kimliğini gerektirir. Geliştirme sırasında bundan sonra `cargo run` kullanılabilir.
 
@@ -63,7 +63,7 @@ Ardından oturumu kapatıp açın. `input` grubu klavye aygıtlarına genel okum
 bash scripts/install.sh
 ```
 
-Kurulum derlenmiş uygulamayı `~/.local/bin/just-whisper`, masaüstü girişini uygulamalar dizinine ve eklentiyi `~/.local/share/gnome-shell/extensions/just-whisper@local` altına kopyalar. Eklentiyi mevcut etkin eklentileri koruyarak açar. GNOME yeni eklentiyi oturum sırasında görmezse bir sonraki oturum için etkinleştirir; oturumu kapatıp açın. Eklentiyi sonradan elle açmak için:
+Kurulum derlenmiş uygulamayı `~/.local/bin/just-whisper`, masaüstü girişini uygulamalar dizinine ve eklentiyi `~/.local/share/gnome-shell/extensions/just-whisper@local` altına kopyalar. Eklentiyi mevcut etkin eklentileri koruyarak açar. GNOME yeni eklentiyi görmezse veya güncellemeden sonra eski sürümü kullanıyorsa oturumu kapatıp açın. Eklentiyi sonradan elle açmak için:
 
 ```sh
 gnome-extensions enable just-whisper@local
@@ -75,13 +75,31 @@ Uygulama her açılışta `systemctl --user start ydotoold.service` ile yapışt
 
 Panoya kopyalandıktan sonra uygulama yapıştırmadan önce 150 ms bekler. Bu süre, `wl-copy` geçici bir pencereyle odağı aldığında odağın metin alanına dönmesine ve pano güncellemesinin ulaşmasına zaman verir. Yapıştırma tuşları 25 ms aralıklarla gönderilir.
 
-Pencereyi kapatmak uygulamayı arka planda bırakır. Tamamen kapatmak için "Uygulamadan çık" düğmesini kullanın. Yalnızca arka planda başlatmak için:
+Pencereyi kapatmak uygulamayı arka planda bırakır. Uygulama çalışırken sistem tepsisinde (`StatusNotifierItem` / AppIndicator) mikrofon simgesiyle görünür; menüden anlık durumu görebilir, ayarları açıp gizleyebilir veya uygulamadan çıkabilirsiniz. Tamamen kapatmak için menüdeki "Çıkış" seçeneğini veya "Uygulamadan çık" düğmesini kullanın. Yalnızca arka planda başlatmak için:
 
 ```sh
 just-whisper --background
 ```
 
 Uygulama sayfasındaki "Sistem açılışında başlat" seçeneğini açıp "Ayarları kaydet" düğmesine basın. Uygulama sonraki oturum açılışlarında pencere göstermeden arka planda başlar. Seçenek varsayılan olarak kapalıdır. Kapatıp kaydetmek otomatik başlatmayı kaldırır. Başlangıç kaydı `$XDG_CONFIG_HOME/autostart/io.github.justwhisper.App.desktop` dosyasındadır; XDG değişkeni yoksa `~/.config/autostart` kullanılır. Kayıt, ayarı kaydeden uygulamanın tam dosya yolunu kullanır. Kalıcı kullanım için kurulu uygulamadan etkinleştirin.
+
+## Gemini Transcribe Live 1
+
+**Konuşma modeli → Gemini Transcribe Live 1 · Bulut** seçeneğini açın. [Google AI Studio](https://aistudio.google.com/apikey) üzerinden aldığınız API anahtarını girip **Etkinleştir** düğmesine basın. Anahtar GNOME Anahtarlığı’na kaydedilir. Bunun için `secret-tool` gerekir (Fedora’da `libsecret`, Debian/Ubuntu’da `libsecret-tools`). Uygulama anahtarı ayar dosyasına yazmaz. Anahtarın model erişimi ilk bağlantıda belli olur.
+
+Kayıtlı anahtarınız varsa alanı boş bırakabilirsiniz. Uygulamanın başlatıldığı ortamda `GEMINI_API_KEY` veya `GOOGLE_API_KEY` tanımlıysa sırasıyla bu değerler anahtarlıktan önce kullanılır. Ortam değişkeniyle çalışırken `secret-tool` gerekmez.
+
+[Gemini Live API](https://aistudio.google.com/docs/live-api/live-transcribe) internet bağlantısı gerektirir ve kullanım ücretli olabilir. Ses kayıt sırasında 16 kHz mono PCM olarak Google’a iletilir. İptal, aktarımı ve yapıştırmayı durdurur. Önceden gönderilmiş ses geri alınamaz. Tuşu bıraktığınızda sonuç aktif alana bir kez yapıştırılır. Türkçe, İngilizce ve otomatik dil seçimi desteklenir. Yerel model indirme, GPU ve model belleği ayarları Gemini için geçerli değildir.
+
+Gemini bağlantısı, en az 250 ms ses birikip ses seviyesi eşiği geçilince açılır. Kısa dokunuşlar ve dijital sessizlik bağlantı açmaz. Bağlantı erken kapanırsa mikrofon tuş bırakılana kadar kayda devam eder. Geçici bağlantı kesintisinde tuş bırakılınca uygulama bellekteki kaydın tamamını Google’a bir kez daha gönderebilir. Bu, ek kullanıma yol açabilir. İptal edilen kayıtlar ve açıkça reddedilen istekler yeniden gönderilmez.
+
+Önceki Gemini kaydı işlenirken yeni bir kayıt başlatabilirsiniz. Mikrofon açıkken yapıştırma bekler. Yanıtlar farklı sırayla gelse bile metinler kayıt sırasıyla yapıştırılır. "İptal" etkin kaydı ve henüz yapıştırılmamış sonuçları iptal eder. Ses aktarımı bittikten sonra kesin yanıt için 12 saniye beklenir. Taslak her değiştiğinde süre yeniden başlar. Boş veya aynı taslak süreyi uzatmaz. Tuş bırakıldıktan sonraki 20 saniyelik bağlantı zaman aşımı da yeni metin geldikçe yenilenir. Kesin yanıt gelmezse son geçerli taslak kullanılır. Taslak eksik veya hatalı olabilir. Hiç metin gelmezse yapıştırma yapılmaz.
+
+Dosya için de aynı anahtarı kullanabilirsiniz. `--backend` belirtilmezse uygulamada etkin olan model kullanılır. Dosyayı yerel işlemek için `--backend whisper` veya `--backend qwen3` seçin.
+
+```sh
+just-whisper --transcribe recording.wav --backend gemini-transcribe-live-1 --language tr
+```
 
 ## Qwen3-ASR 1.7B
 
@@ -109,7 +127,7 @@ bash scripts/setup-qwen.sh
 
 Çalıştırma API'si [Qwen'in resmi Transformers örneğine](https://github.com/QwenLM/Qwen3-ASR#python-package-usage) dayanır.
 
-## Model yükleme ayarı
+## Yerel model yükleme ayarı
 
 "Modeli tuşa basınca yükle" açıkken mikrofon kayıt süreci model yüklemeden önce başlatılır. Kayıt 48 kHz mono PCM olarak bellekte birikir; seçilen model ayrı iş parçacığında yüklenir. Tuş model yüklenmeden bırakılırsa kayıt durur, gürültü azaltma ve 16 kHz dönüşümü tamamlanır, model hazır olunca ilk örnek dahil bütün kayıt modele verilir. Metin çıktıktan sonra model, "Modeli bellekte tutma süresi" kadar hazır kalır. Varsayılan süre 5 dakikadır. Yeni bir kayıt modeli tekrar kullanır ve kayıt/işleme bittikten sonra süre baştan başlar. Model kayıt veya işleme sırasında boşaltılmaz.
 
@@ -117,13 +135,13 @@ Performans sayfasındaki "Modeli bellekte tutma süresi" alanından Hemen boşal
 
 "Modeli tuşa basınca yükle" kapalıyken uygulama modeli önceden yükler ve sonraki kayıtlar için sürekli bellekte tutar; süre seçimi bu modda devre dışıdır. Böylece model yükleme beklemesi ortadan kalkar, bellek kullanımı artar. Ayar değişiklikleri "Ayarları kaydet" düğmesiyle uygulanır.
 
-Mikrofon yalnızca kayıt sırasında açılır. İki dakikalık üst sınırda kayıt otomatik durur. Mikrofon hatasında veya boş kayıtta sonuç yazılmaz. Çeviri sırasında yeni kayıt kabul edilmez. "İptal" kaydı/işlemeyi durdurur. Kısayol kaybolursa kayıt iptal edilir.
+Mikrofon yalnızca kayıt sırasında açılır. İki dakikalık üst sınırda kayıt otomatik durur. Mikrofon hatasında veya boş kayıtta sonuç yazılmaz. Whisper ve Qwen çeviri sırasında yeni kayıt kabul etmez. "İptal" kaydı/işlemeyi durdurur. Kısayol kaybolursa kayıt iptal edilir.
 
 ## Gürültü azaltma
 
-"Gürültü azaltma" varsayılan olarak açıktır; eski ayar dosyaları da bu varsayılanı kullanır. DeepFilterNet3, tuş bırakıldıktan sonra 48 kHz kayıttaki arka plan gürültüsünü CPU üzerinde azaltır. Ardından ses, frekans katlanmasını önleyen yeniden örnekleme ile tanıma için 16 kHz'e dönüştürülür. İşlem sırasında "Gürültü azaltılıyor…" görünür. "İptal" temizlemeyi de durdurur.
+"Gürültü azaltma" varsayılan olarak açıktır; eski ayar dosyaları da bu varsayılanı kullanır. DeepFilterNet3, 48 kHz kayıttaki arka plan gürültüsünü CPU üzerinde azaltır. Bu işlem Whisper ve Qwen için tuş bırakıldığında, Gemini için kayıt sırasında yapılır. Ardından ses, frekans katlanmasını önleyen yeniden örnekleme ile tanıma için 16 kHz'e dönüştürülür. Yerel modellerde işlem sırasında "Gürültü azaltılıyor…" görünür. "İptal" temizlemeyi de durdurur.
 
-Gürültü azaltma modeli uygulama dosyasına gömülüdür; bu filtre için ek model indirme, Python veya ağ bağlantısı gerekmez. İlk sesli kayıtta hazırlanır ve sonraki kayıtlar için bellekte tutulur. Her kayıt ayrı filtre durumuyla başlar. Son ses paketleri sıfırla doldurulur, filtre gecikmesi telafi edilir ve kaydın uzunluğu korunur. Sessizlik ve çok kısa tuş basmaları filtreyi yüklemez. Temizleme sonrası enerji kontrolü, yeterince bastırılmış gürültünün Whisper'a gitmesini engeller; bu kontrol tam bir konuşma algılayıcısı değildir.
+Gürültü azaltma modeli uygulama dosyasına gömülüdür; bu filtre için ek model indirme, Python veya ağ bağlantısı gerekmez. Whisper ve Qwen için ilk sesli kayıtta hazırlanır ve sonraki kayıtlar için bellekte tutulur. Gemini her canlı oturumda kendi filtresini kullanır. Her kayıt ayrı filtre durumuyla başlar. Son ses paketleri sıfırla doldurulur, filtre gecikmesi telafi edilir ve kaydın uzunluğu korunur. Sessizlik ve çok kısa tuş basmaları filtreyi yüklemez. Temizleme sonrası enerji kontrolü, yeterince bastırılmış gürültünün Whisper'a gitmesini engeller; bu kontrol tam bir konuşma algılayıcısı değildir.
 
 Kafe, fan ve benzeri arka plan seslerini azaltmak için kullanılabilir. Yakındaki kişilerin konuşmalarını tamamen ayırma garantisi yoktur. Mikrofonu ağza yakın tutmak yardımcı olur. Sessiz ortamda sesiniz bozulursa seçeneği kapatıp "Ayarları kaydet" düğmesine basın. Bu, filtre modelini bellekten çıkarır. Filtre hatası arayüzde gösterilir; aynı seçenekle temizlemeden devam edebilirsiniz.
 
@@ -135,7 +153,11 @@ Ayarlar > Ses bölümündeki slider, konuşma tuşu basılıyken sistem çıkı�
 
 ## Overlay
 
-GNOME, GTK layer-shell protokolünü desteklemediği için Shell eklentisi göstergeyi çizer. GTK4 uygulaması oturum D-Bus hattında `io.github.justwhisper.App` adından `/io/github/justwhisper/App` yolundaki `io.github.justwhisper.Overlay.Update(sad)` sinyalini gönderir. Durum `hidden`, `recording` veya `processing`; dizi gerçek sesin FFT bantlarıdır. Eklenti odağı ve klavye girişini almaz, aktif pencerenin monitöründe altta görünür. Uygulama kapanırsa veya sinyal kesilirse gizlenir.
+GNOME, GTK layer-shell protokolünü desteklemediği için Shell eklentisi göstergeyi çizer. GTK4 uygulaması oturum D-Bus hattında `io.github.justwhisper.App` adından `/io/github/justwhisper/App` yolundaki `io.github.justwhisper.Overlay.Update(sad)` sinyalini gönderir. Durum `hidden`, `recording` veya `processing`; dizi gerçek sesin FFT bantlarıdır. Gösterge birincil monitörde GNOME saatinin hemen altında açılır. Klavye odağını almaz ve tıklamaları engellemez.
+
+Gemini taslağı geldiğinde siyah kapsül aşağı doğru genişler. Ses çubuklarının altındaki kelimeler sağdan sola kayar. Ortadaki kelime beyazdır, iki yanındaki kelimeler kenarlara doğru silikleşir. En az iki kelime geldiğinde en yeni kelime sağda kalır ve sonraki kelime geldiğinde merkeze kayar. Tuşu bıraktığınızda da sonuç beklenirken bu düzen korunur. Gösterge açıkken uygulama sadece son yedi kelimeyi göstergeye özel D-Bus sinyaliyle iletir. Bu kelimeler tanı günlüğüne yazılmaz.
+
+Kapsül tam siyah, kenarlıksız ve gölgesizdir. İşlem bittiğinde gösterge yukarı çıkar, panelin alt kenarına değince yassılaşır ve iki yana dalgalar yayılır. Uygulama kapanırsa veya üç saniye sinyal gelmezse aynı hareketle gizlenir. Gizliyken animasyon durur. **Uygulama → Konuşma göstergesi** ayarıyla açıp kapatabilirsiniz.
 
 Bu sürüm GNOME Wayland içindir. Diğer Wayland masaüstlerinde portal desteğine bağlı olarak kısayol ve ydotool çalışabilir; overlay için o masaüstüne uygun bir uygulama gerekir.
 
@@ -143,10 +165,26 @@ Bu sürüm GNOME Wayland içindir. Diğer Wayland masaüstlerinde portal desteğ
 
 Ayarlar `$XDG_CONFIG_HOME/just-whisper/config.json`, modeller `$XDG_DATA_HOME/just-whisper/models/` altında tutulur. XDG değişkenleri yoksa `~/.config` ve `~/.local/share` kullanılır. Ham kayıt diske kaydedilmez.
 
+Masaüstü uygulamasının tanı günlüğü `$XDG_STATE_HOME/just-whisper/just-whisper.log` dosyasındadır. Varsayılan yol `~/.local/state/just-whisper/just-whisper.log` şeklindedir. Dosya yalnızca kullanıcı tarafından okunabilir ve 1 MiB dolduğunda bir önceki günlük `.log.1` olarak saklanır. Zaman damgası, süreç ve kayıt numarası, AltGr durumu, mikrofon süreleri, bağlantı aşamaları, hata kodları ve yapıştırma süreleri kaydedilir. Ses, konuşma metni, pano içeriği, diğer tuşların kimlikleri ve API anahtarı kaydedilmez.
+
+```sh
+tail -n 100 "${XDG_STATE_HOME:-$HOME/.local/state}/just-whisper/just-whisper.log"
+```
+
+Bir dakika bekledikten sonra art arda iki kaydı, gerçek mikrofonu ve Gemini hizmetini kullanmadan FFmpeg ile sınamak için `cargo test live_after_idle_reopens_ffmpeg_on_immediate_repress -- --ignored --nocapture` çalıştırın.
+
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+```
+
+GJS ve GTK 3 kuruluysa göstergeyi mikrofona veya masaüstü oturumuna ihtiyaç duymadan sınayabilirsiniz. Test, açılışı, kapsülün rengini, daralmayı, kelime geçişlerini, dönüş dalgalarını ve panel sınırını denetler.
+
+```sh
+gjs -m scripts/test-overlay.js
+# XWayland oturumunda yüksek ölçekli kapsülü de denetlemek için
+GDK_SCALE=2 gjs -m scripts/test-overlay.js --hidpi
 ```
 
 GTK oturumunda sayfa geçişlerini, Türkçe aramayı, model seçimini ve küçük pencerede indirme kontrollerini doğrulamak için:

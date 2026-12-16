@@ -1,17 +1,20 @@
 use crate::{
     audio::{self, AudioBuffer, Capture},
     config::{AsrBackend, Config},
+    diagnostics,
+    gemini::{self, Session},
     noise::Processor,
     output,
     qwen::Qwen,
     residency::Resident,
-    system_volume::SystemVolume,
+    system_volume,
 };
 use anyhow::{Context, Result};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Sender},
     },
     thread::{self, JoinHandle},
@@ -28,6 +31,7 @@ pub enum Event {
     Error(String),
     Recording(Arc<Mutex<AudioBuffer>>),
     Processing,
+    Preview(u64, String),
     Done(String),
     Shortcut(String),
     ShortcutConfiguration { portal_supported: bool },
@@ -35,8 +39,8 @@ pub enum Event {
 }
 
 enum Command {
-    Start,
-    Stop,
+    Start(Instant),
+    Stop(Instant),
     Cancel,
     Configure(Config),
     Shutdown,
@@ -46,37 +50,55 @@ enum Command {
 pub struct Controller {
     sender: Sender<Command>,
     pub phase: Arc<AtomicU8>,
-    pub abort: Arc<std::sync::atomic::AtomicBool>,
+    abort: Arc<AtomicBool>,
+    live: Arc<AtomicBool>,
+    pressed: Arc<AtomicBool>,
 }
 
 impl Controller {
-    pub fn start(&self) {
+    pub fn start(&self) -> bool {
+        // Live capture is serialized by the engine's command queue. Enqueue both
+        // edges even when the preceding release is still being handled.
         if self
             .phase
             .compare_exchange(IDLE, RECORDING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+            .is_err()
+            && !self.live.load(Ordering::SeqCst)
         {
-            let _ = self.sender.send(Command::Start);
+            trace!("press.busy");
+            return false;
         }
+        self.pressed.store(true, Ordering::SeqCst);
+        trace!("press.queued");
+        self.sender.send(Command::Start(Instant::now())).is_ok()
     }
     pub fn stop(&self) {
-        if self
-            .phase
-            .compare_exchange(RECORDING, PROCESSING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        self.pressed.store(false, Ordering::SeqCst);
+        if self.live.load(Ordering::SeqCst)
+            || self
+                .phase
+                .compare_exchange(RECORDING, PROCESSING, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
         {
-            let _ = self.sender.send(Command::Stop);
+            trace!("release.queued");
+            let _ = self.sender.send(Command::Stop(Instant::now()));
         }
     }
     pub fn cancel(&self) {
+        trace!("abort.request");
         self.abort.store(true, Ordering::SeqCst);
+        self.pressed.store(false, Ordering::SeqCst);
         let _ = self.sender.send(Command::Cancel);
     }
     pub fn configure(&self, config: Config) {
+        let live = config.asr_backend == AsrBackend::Gemini;
         let _ = self.sender.send(Command::Configure(config));
+        self.live.store(live, Ordering::SeqCst);
     }
     pub fn shutdown(&self) {
+        trace!("abort.request");
         self.abort.store(true, Ordering::SeqCst);
+        self.pressed.store(false, Ordering::SeqCst);
         let _ = self.sender.send(Command::Shutdown);
     }
 }
@@ -263,8 +285,28 @@ fn transcribe_whisper(
     Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+struct Pending {
+    id: u64,
+    released: Instant,
+    progress: gemini::Progress,
+    worker: JoinHandle<Result<String>>,
+}
+
+impl Pending {
+    fn ready(&self) -> bool {
+        self.worker.is_finished() || self.progress.expired(self.released)
+    }
+}
+
 pub fn spawn(config: Config, events: Sender<Event>) -> Controller {
-    spawn_with(config, events, Capture::start, load, output::insert)
+    spawn_with(
+        config,
+        events,
+        Capture::start,
+        load,
+        output::insert,
+        Session::start,
+    )
 }
 
 fn spawn_with(
@@ -272,23 +314,76 @@ fn spawn_with(
     events: Sender<Event>,
     capture_audio: impl Fn() -> Result<Capture> + Send + 'static,
     load_model: impl Fn(&Config, &Sender<Event>) -> Loading + Send + 'static,
-    insert_text: impl Fn(&str, &str) -> Result<()> + Send + 'static,
+    insert_text: impl Fn(&str, &str, &dyn Fn() -> bool) -> Result<()> + Send + Sync + 'static,
+    start_live: impl Fn(&Config, Arc<AtomicBool>) -> Session + Send + 'static,
 ) -> Controller {
     let (sender, receiver) = mpsc::channel();
     let phase = Arc::new(AtomicU8::new(IDLE));
     let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pressed = Arc::new(AtomicBool::new(false));
     let controller = Controller {
+        pressed: pressed.clone(),
         sender,
         phase: phase.clone(),
         abort: abort.clone(),
+        live: Arc::new(AtomicBool::new(config.asr_backend == AsrBackend::Gemini)),
     };
     thread::spawn(move || {
         let mut capture: Option<Capture> = None;
-        let mut system_volume: Option<SystemVolume> = None;
+        let mut live: Option<Session> = None;
+        let mut next_id = 0;
+        let mut last_audio = (0, Instant::now());
+        let mut pending = VecDeque::<Pending>::new();
+        let mut pasting: Option<JoinHandle<Event>> = None;
+        let volume = system_volume::worker(events.clone());
+        let mut live_abort = Arc::new(AtomicBool::new(false));
         let mut resident = Resident::<Model>::default();
         let mut loading: Option<Loading> = None;
         let mut noise = Processor::default();
-        if !config.load_on_press && config.validate().is_ok() {
+        let status = events.clone();
+        let stopping = abort.clone();
+        let deliver = Arc::new(
+            move |result: Result<String>, shortcut: &str, cancelled: &AtomicBool| {
+                let ready = || {
+                    while pressed.load(Ordering::SeqCst)
+                        && !cancelled.load(Ordering::SeqCst)
+                        && !stopping.load(Ordering::SeqCst)
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    !cancelled.load(Ordering::SeqCst) && !stopping.load(Ordering::SeqCst)
+                };
+                match result {
+                    _ if cancelled.load(Ordering::SeqCst) => Event::Done("İptal edildi".into()),
+                    Ok(text) if text.is_empty() => {
+                        trace!("result.empty");
+                        Event::Done("Konuşma algılanmadı".into())
+                    }
+                    Ok(text) => {
+                        trace!("paste.start");
+                        let _ = status.send(Event::Status("Aktif alana yazılıyor…".into()));
+                        let result = insert_text(&text, shortcut, &ready);
+                        trace!(
+                            "paste.end ok={} cancelled={}",
+                            result.is_ok(),
+                            cancelled.load(Ordering::SeqCst)
+                        );
+                        match result {
+                            Ok(()) => Event::Done(text),
+                            Err(e) => Event::Error(format!("{e:#}")),
+                        }
+                    }
+                    Err(e) => {
+                        trace!("result.failed");
+                        Event::Error(format!("{e:#}"))
+                    }
+                }
+            },
+        );
+        if config.asr_backend != AsrBackend::Gemini
+            && !config.load_on_press
+            && config.validate().is_ok()
+        {
             loading = Some(load_model(&config, &events));
         }
         loop {
@@ -310,15 +405,89 @@ fn spawn_with(
             ) {
                 let _ = events.send(Event::Backend("Model bellekten çıkarıldı".into()));
             }
-            let command = match receiver.recv_timeout(Duration::from_millis(50)) {
+            let command = match receiver.recv_timeout(Duration::from_millis(30)) {
                 Ok(c) => c,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(recording) = &capture {
+                        let data = recording.buffer.lock().unwrap();
+                        if !data.finished {
+                            if data.samples.len() != last_audio.0 {
+                                last_audio = (data.samples.len(), Instant::now());
+                            } else if last_audio.1.elapsed() > Duration::from_secs(2) {
+                                trace!("mic.stalled samples={}", last_audio.0);
+                                last_audio.1 = Instant::now();
+                            }
+                            if let Some(session) = &mut live {
+                                session.feed(&data.samples);
+                                if let Some(text) = session.progress.preview() {
+                                    let _ = events.send(Event::Preview(next_id, text));
+                                }
+                            }
+                            continue;
+                        }
+                        // Only the engine knows which capture this EOF belongs to.
+                        // A delayed GTK frame must never stop the next recording.
+                        phase.store(PROCESSING, Ordering::SeqCst);
+                        trace!("capture.auto_stop");
+                        Command::Stop(Instant::now())
+                    } else {
+                        // Only the head can paste. Never wait for a server, clipboard
+                        // owner or key injector on the microphone command loop.
+                        if pasting.as_ref().is_some_and(JoinHandle::is_finished) {
+                            let outcome =
+                                pasting.take().unwrap().join().unwrap_or_else(|_| {
+                                    Event::Error("Yapıştırma işlemi durdu".into())
+                                });
+                            if pending.is_empty() {
+                                phase.store(IDLE, Ordering::SeqCst);
+                                let _ = events.send(outcome);
+                            } else if let Event::Error(_) = outcome {
+                                let _ = events.send(outcome);
+                            }
+                        }
+                        // Only the latest take owns the preview. Pasting still
+                        // follows recording order, independently of UI updates.
+                        if let Some(last) = pending.back()
+                            && last.id == next_id
+                            && let Some(text) = last.progress.preview()
+                        {
+                            let _ = events.send(Event::Preview(next_id, text));
+                        }
+                        if pasting.is_none() && pending.front().is_some_and(Pending::ready) {
+                            let Pending {
+                                id,
+                                released: at,
+                                worker,
+                                progress,
+                            } = pending.pop_front().unwrap();
+                            let insert = deliver.clone();
+                            let shortcut = config.paste_shortcut.clone();
+                            let cancel = live_abort.clone();
+                            pasting = Some(thread::spawn(move || {
+                                diagnostics::set_take(id);
+                                trace!(
+                                    "queue.head elapsed_ms={} ready={}",
+                                    at.elapsed().as_millis(),
+                                    worker.is_finished()
+                                );
+                                let result = if worker.is_finished() {
+                                    gemini::join(worker)
+                                } else {
+                                    progress.result()
+                                };
+                                insert(result, &shortcut, &cancel)
+                            }));
+                        }
+                        continue;
+                    }
+                }
                 Err(_) => break,
             };
             match command {
                 Command::Shutdown => {
+                    live_abort.store(true, Ordering::SeqCst);
                     drop(capture.take());
-                    drop(system_volume.take());
+                    let _ = volume.send((next_id, 100));
                     break;
                 }
                 Command::Configure(next) => {
@@ -334,11 +503,16 @@ fn spawn_with(
                     if !config.load_on_press && next.load_on_press {
                         resident.finish_use(Instant::now());
                     }
+                    trace!(
+                        "config.apply backend={:?} noise={} hotkey={:?}",
+                        next.asr_backend, next.noise_reduction, next.hotkey_mode
+                    );
                     config = next;
                     if !config.noise_reduction {
                         noise.release();
                     }
-                    if !config.load_on_press
+                    if config.asr_backend != AsrBackend::Gemini
+                        && !config.load_on_press
                         && resident.model.is_none()
                         && loading.is_none()
                         && config.validate().is_ok()
@@ -346,7 +520,24 @@ fn spawn_with(
                         loading = Some(load_model(&config, &events));
                     }
                 }
-                Command::Start => {
+                Command::Start(at) => {
+                    if capture.is_some() {
+                        trace!("capture.duplicate");
+                        continue;
+                    }
+                    if config.asr_backend == AsrBackend::Gemini {
+                        phase.store(RECORDING, Ordering::SeqCst);
+                    }
+                    next_id += 1;
+                    last_audio = (0, Instant::now());
+                    diagnostics::set_take(next_id);
+                    trace!(
+                        "capture.start queue_ms={} pending={} pasting={} backend={:?}",
+                        at.elapsed().as_millis(),
+                        pending.len(),
+                        pasting.is_some(),
+                        config.asr_backend
+                    );
                     abort.store(false, Ordering::SeqCst);
                     let result = config.validate().and_then(|_| capture_audio());
                     match result {
@@ -354,27 +545,41 @@ fn spawn_with(
                             // Start capture BEFORE launching model I/O. Every sample is retained.
                             let _ = events.send(Event::Recording(recording.buffer.clone()));
                             capture = Some(recording);
-                            if resident.model.is_none() && loading.is_none() {
+                            if config.asr_backend == AsrBackend::Gemini {
+                                live = Some(start_live(&config, live_abort.clone()));
+                            } else if resident.model.is_none() && loading.is_none() {
                                 loading = Some(load_model(&config, &events));
                             }
-                            match SystemVolume::duck(config.system_volume_percent) {
-                                Ok(volume) => system_volume = volume,
-                                Err(error) => {
-                                    let _ = events.send(Event::Status(format!(
-                                        "Sistem sesi ayarlanamadı: {error:#}"
-                                    )));
-                                }
-                            }
+                            let _ = volume.send((next_id, config.system_volume_percent));
                         }
                         Err(e) => {
-                            phase.store(IDLE, Ordering::SeqCst);
+                            trace!("capture.failed");
+                            phase.store(
+                                if pending.is_empty() && pasting.is_none() {
+                                    IDLE
+                                } else {
+                                    PROCESSING
+                                },
+                                Ordering::SeqCst,
+                            );
                             let _ = events.send(Event::Error(format!("{e:#}")));
                         }
                     }
                 }
                 Command::Cancel => {
-                    let was_recording = capture.take().is_some();
-                    drop(system_volume.take());
+                    live_abort.store(true, Ordering::SeqCst);
+                    live_abort = Arc::new(AtomicBool::new(false));
+                    live = None;
+                    let was_recording = capture.is_some();
+                    if let Some(mut recording) = capture.take() {
+                        recording.request_stop();
+                        let id = next_id;
+                        thread::spawn(move || {
+                            diagnostics::set_take(id);
+                            drop(recording);
+                        });
+                    }
+                    let _ = volume.send((next_id, 100));
                     if config.load_on_press {
                         loading = None;
                     }
@@ -382,24 +587,57 @@ fn spawn_with(
                     // A stale Cancel must not reset the phase of a take whose
                     // Start is still queued behind it; that take would then
                     // ignore its own release and record until the time limit.
-                    if was_recording {
+                    trace!(
+                        "capture.cancel active={was_recording} pending={}",
+                        pending.len()
+                    );
+                    if was_recording || !pending.is_empty() || pasting.is_some() {
+                        pasting = None;
+                        pending.clear();
                         phase.store(IDLE, Ordering::SeqCst);
                     }
                     let _ = events.send(Event::Done("Kayıt iptal edildi".into()));
                 }
-                Command::Stop => {
-                    drop(system_volume.take());
-                    let Some(recording) = capture.take() else {
+                Command::Stop(at) => {
+                    let Some(mut recording) = capture.take() else {
+                        trace!("release.ignored");
                         continue;
                     };
+                    trace!("capture.release queue_ms={}", at.elapsed().as_millis());
+                    recording.request_stop();
+                    let _ = volume.send((next_id, 100));
+                    phase.store(PROCESSING, Ordering::SeqCst);
                     let _ = events.send(Event::Processing);
+                    if let Some(session) = live.take() {
+                        let progress = session.progress.clone();
+                        let id = next_id;
+                        let worker = thread::spawn(move || {
+                            diagnostics::set_take(id);
+                            let samples = recording.finish()?;
+                            session.finish(&samples)
+                        });
+                        pending.push_back(Pending {
+                            id,
+                            released: at,
+                            progress,
+                            worker,
+                        });
+                        trace!("queue.add depth={}", pending.len());
+                        continue;
+                    }
                     let result: Result<String> = (|| {
                         let samples = recording.finish()?;
+                        anyhow::ensure!(
+                            config.asr_backend != AsrBackend::Gemini,
+                            "Kayıt sırasında model değişti. Yeniden deneyin."
+                        );
+
                         if config.noise_reduction
                             && audio::has_speech(&samples, audio::CAPTURE_RATE)
                         {
                             let _ = events.send(Event::Status("Gürültü azaltılıyor…".into()));
                         }
+                        trace!("local.prepare noise={}", config.noise_reduction);
                         let samples = noise.prepare(samples, config.noise_reduction, &abort)?;
                         if !audio::has_speech(&samples, audio::SAMPLE_RATE) {
                             return Ok(String::new());
@@ -420,6 +658,7 @@ fn spawn_with(
                         if abort.load(Ordering::SeqCst) {
                             return Ok(String::new());
                         }
+                        trace!("local.transcribe");
                         transcribe(
                             resident.model.as_mut().unwrap(),
                             &config,
@@ -427,19 +666,7 @@ fn spawn_with(
                             abort.clone(),
                         )
                     })();
-                    let outcome = match result {
-                        Ok(text) if text.is_empty() => Event::Done("Konuşma algılanmadı".into()),
-                        Ok(text) if !abort.load(Ordering::SeqCst) => {
-                            let _ = events.send(Event::Status("Aktif alana yazılıyor…".into()));
-                            match insert_text(&text, &config.paste_shortcut) {
-                                Ok(()) => Event::Done(text),
-                                Err(e) => Event::Error(format!("{e:#}")),
-                            }
-                        }
-                        Ok(_) => Event::Done("İptal edildi".into()),
-                        Err(e) if !abort.load(Ordering::SeqCst) => Event::Error(format!("{e:#}")),
-                        Err(_) => Event::Done("İptal edildi".into()),
-                    };
+                    let outcome = deliver(result, &config.paste_shortcut, &abort);
                     if config.asr_backend == AsrBackend::Qwen3
                         && (abort.load(Ordering::SeqCst) || matches!(outcome, Event::Error(_)))
                     {
@@ -469,19 +696,14 @@ pub fn transcribe_file(config: &Config, audio: &std::path::Path) -> Result<Strin
     if !output.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr));
     }
-    let samples: Vec<_> = output
-        .stdout
-        .chunks_exact(4)
-        .map(|bytes| {
-            let sample = f32::from_le_bytes(bytes.try_into().unwrap());
-            if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-        .collect();
+    let samples = audio::decode_pcm(&output.stdout);
     let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if config.asr_backend == AsrBackend::Gemini {
+        if !audio::has_speech(&samples, audio::CAPTURE_RATE) {
+            return Ok(String::new());
+        }
+        return Session::start(config, abort).finish(&samples);
+    }
     let samples = Processor::default().prepare(samples, config.noise_reduction, &abort)?;
     if !audio::has_speech(&samples, audio::SAMPLE_RATE) {
         return Ok(String::new());
@@ -494,6 +716,276 @@ pub fn transcribe_file(config: &Config, audio: &std::path::Path) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_capture() -> Result<Capture> {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        let capture = Capture::from_command(command)?;
+        capture.buffer.lock().unwrap().samples = vec![0.2; audio::CAPTURE_RATE / 2];
+        Ok(capture)
+    }
+
+    #[test]
+    #[ignore = "One minute idle plus three synthetic, real-time FFmpeg takes"]
+    fn live_after_idle_reopens_ffmpeg_on_immediate_repress() {
+        let (events, rx) = mpsc::channel();
+        let (paste, pasted) = mpsc::channel();
+        let controller = spawn_with(
+            Config {
+                asr_backend: AsrBackend::Gemini,
+                ..Config::default()
+            },
+            events,
+            || {
+                let mut cmd = std::process::Command::new("ffmpeg");
+                cmd.args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-re",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=420:sample_rate=48000",
+                    "-f",
+                    "f32le",
+                    "-flush_packets",
+                    "1",
+                    "pipe:1",
+                ]);
+                Capture::from_command(cmd)
+            },
+            |_, _| unreachable!(),
+            move |_, _, ready| {
+                assert!(ready());
+                paste.send(())?;
+                Ok(())
+            },
+            |_, _| {
+                let (reply, response) = mpsc::channel();
+                reply.send(Ok("test".into())).unwrap();
+                Session::controlled(response)
+            },
+        );
+        let limit = Duration::from_secs(3);
+        for i in 0..3 {
+            if i == 1 {
+                pasted.recv_timeout(limit).unwrap();
+                thread::sleep(Duration::from_secs(60));
+            }
+            let start = Instant::now();
+            assert!(controller.start());
+            let buffer = loop {
+                match rx.recv_timeout(limit).unwrap() {
+                    Event::Recording(mic) => break mic,
+                    Event::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+            };
+            while buffer.lock().unwrap().samples.len() < audio::CAPTURE_RATE / 2 {
+                assert!(start.elapsed() < limit);
+                thread::sleep(Duration::from_millis(5));
+            }
+            eprintln!(
+                "take {} reached 500 ms of audio in {:?}",
+                i + 1,
+                start.elapsed()
+            );
+            assert_eq!(controller.phase.load(Ordering::SeqCst), RECORDING);
+            controller.stop();
+        }
+        pasted.recv_timeout(limit).unwrap();
+        pasted.recv_timeout(limit).unwrap();
+        controller.shutdown();
+    }
+
+    #[test]
+    fn failed_server_cannot_stop_a_held_microphone() {
+        let (events, receiver) = mpsc::channel();
+        let controller = spawn_with(
+            Config {
+                asr_backend: AsrBackend::Gemini,
+                ..Config::default()
+            },
+            events,
+            fake_capture,
+            |_, _| unreachable!(),
+            |_, _, _| panic!("no paste on error"),
+            |_, _| Session::disconnected(anyhow::anyhow!("quota"), false),
+        );
+        for _ in 0..2 {
+            assert!(controller.start());
+            let Event::Recording(mic) = receiver.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!()
+            };
+            assert!(receiver.recv_timeout(Duration::from_millis(175)).is_err());
+            assert!(!mic.lock().unwrap().finished);
+            assert_eq!(controller.phase.load(Ordering::SeqCst), RECORDING);
+            controller.stop();
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(2)),
+                Ok(Event::Processing)
+            ));
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(2)),
+                Ok(Event::Error(_))
+            ));
+            assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+        }
+        controller.shutdown();
+    }
+
+    #[test]
+    fn second_press_opens_mic_during_slow_paste_and_defers_chord() {
+        let (events, _receiver) = mpsc::channel();
+        let (sessions, replies) = mpsc::channel();
+        let (started, copying) = mpsc::channel();
+        let (paste, pasted) = mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let gate = barrier.clone();
+        let controller = spawn_with(
+            Config {
+                asr_backend: AsrBackend::Gemini,
+                ..Config::default()
+            },
+            events,
+            fake_capture,
+            |_, _| unreachable!(),
+            move |text, _, ready| {
+                if text == "ilk" {
+                    started.send(())?;
+                    gate.wait();
+                }
+                if ready() {
+                    paste.send(text.to_owned())?;
+                }
+                Ok(())
+            },
+            move |_, _| {
+                let (reply, response) = mpsc::channel();
+                sessions.send(reply).unwrap();
+                Session::controlled(response)
+            },
+        );
+        let limit = Duration::from_secs(2);
+        assert!(controller.start());
+        controller.stop();
+        replies
+            .recv_timeout(limit)
+            .unwrap()
+            .send(Ok("ilk".into()))
+            .unwrap();
+        copying.recv_timeout(limit).unwrap();
+        assert!(controller.start());
+        let second = replies.recv_timeout(limit).unwrap();
+        assert_eq!(controller.phase.load(Ordering::SeqCst), RECORDING);
+        barrier.wait();
+        assert!(pasted.recv_timeout(Duration::from_millis(100)).is_err());
+        controller.stop();
+        second.send(Ok("ikinci".into())).unwrap();
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "ilk");
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "ikinci");
+        controller.shutdown();
+    }
+
+    #[test]
+    fn back_to_back_live_takes_preserve_order_recover_and_cancel() {
+        let (events, receiver) = mpsc::channel();
+        let (sessions, replies) = mpsc::channel();
+        let (paste, pasted) = mpsc::channel();
+        let config = Config {
+            asr_backend: AsrBackend::Gemini,
+            ..Config::default()
+        };
+        let controller = spawn_with(
+            config,
+            events,
+            fake_capture,
+            |_, _| panic!("Live takes must not load a local model"),
+            move |text, _, _| {
+                paste.send(text.to_owned())?;
+                Ok(())
+            },
+            move |_, abort| {
+                let (reply, response) = mpsc::channel();
+                sessions.send((reply, abort)).unwrap();
+                Session::controlled(response)
+            },
+        );
+        let limit = Duration::from_secs(2);
+        let next = || replies.recv_timeout(limit).unwrap();
+        let complete = || {
+            let deadline = Instant::now() + limit;
+            loop {
+                match receiver
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                {
+                    Event::Done(text) => break text,
+                    Event::Error(error) => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+
+        assert!(controller.start());
+        let (first, _) = next();
+        controller.stop();
+        // The next press must work before the first server reply arrives.
+        assert!(controller.start());
+        let (second, _) = next();
+        assert_eq!(controller.phase.load(Ordering::SeqCst), RECORDING);
+        controller.stop();
+        second.send(Ok("ikinci".into())).unwrap();
+        assert!(pasted.recv_timeout(Duration::from_millis(120)).is_err());
+        first.send(Ok("ilk".into())).unwrap();
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "ilk");
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "ikinci");
+        assert_eq!(complete(), "ikinci");
+        assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+
+        // A failure at the front must not block the next reply or leave the
+        // engine processing. Neither result can be delivered during capture.
+        assert!(controller.start());
+        let (failed, _) = next();
+        controller.stop();
+        assert!(controller.start());
+        let (retry, _) = next();
+        failed.send(Err(anyhow::anyhow!("zaman aşımı"))).unwrap();
+        assert!(pasted.recv_timeout(Duration::from_millis(70)).is_err());
+        assert_eq!(controller.phase.load(Ordering::SeqCst), RECORDING);
+        controller.stop();
+        retry.send(Ok("tekrar".into())).unwrap();
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "tekrar");
+        loop {
+            if let Event::Error(text) = receiver.recv_timeout(limit).unwrap() {
+                assert_eq!(text, "zaman aşımı");
+                break;
+            }
+        }
+        assert_eq!(complete(), "tekrar");
+        assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+
+        // A late reply after cancellation cannot overwrite the next recording.
+        assert!(controller.start());
+        let (old, aborted) = next();
+        controller.stop();
+        controller.cancel();
+        assert_eq!(complete(), "Kayıt iptal edildi");
+        assert!(aborted.load(Ordering::SeqCst));
+        assert!(controller.start());
+        let (fresh, aborted) = next();
+        assert!(!aborted.load(Ordering::SeqCst));
+        old.send(Ok("eski".into())).unwrap();
+        controller.stop();
+        fresh.send(Ok("yeni".into())).unwrap();
+        assert_eq!(complete(), "yeni");
+        assert_eq!(pasted.recv_timeout(limit).unwrap(), "yeni");
+        assert!(pasted.try_recv().is_err());
+        assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+        controller.shutdown();
+    }
 
     #[test]
     #[ignore = "Requires the installed Qwen model/runtime and QWEN_TEST_AUDIO pointing to jfk.wav"]
@@ -545,7 +1037,8 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
                 load(config, events)
             },
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+            Session::start,
         );
 
         let take = || {
@@ -661,11 +1154,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let samples = output
-            .stdout
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-            .collect();
+        let samples = audio::decode_pcm(&output.stdout);
         let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let samples = Processor::default().prepare(samples, true, &abort).unwrap();
         let (events, _) = mpsc::channel();
@@ -737,7 +1226,8 @@ mod tests {
                     model
                 })
             },
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+            Session::start,
         );
         controller.start();
         let buffer = loop {

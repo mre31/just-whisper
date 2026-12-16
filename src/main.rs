@@ -1,8 +1,11 @@
+#[macro_use]
+mod diagnostics;
 mod audio;
 mod autostart;
 mod config;
 mod engine;
 mod evdev_hotkey;
+mod gemini;
 mod hotkey;
 mod models;
 mod noise;
@@ -11,6 +14,7 @@ mod process;
 mod qwen;
 mod residency;
 mod system_volume;
+mod tray;
 mod ui;
 
 use gtk::{gio, prelude::*};
@@ -31,11 +35,13 @@ fn main() -> gtk::glib::ExitCode {
                 config.asr_backend = match args.get(index + 1).and_then(|arg| arg.to_str()) {
                     Some("whisper") => config::AsrBackend::Whisper,
                     Some("qwen3") => config::AsrBackend::Qwen3,
-                    _ => anyhow::bail!("--backend whisper veya qwen3 olmalı"),
+                    Some("gemini" | gemini::MODEL) => config::AsrBackend::Gemini,
+                    _ => anyhow::bail!("--backend whisper, qwen3 veya {} olmalı", gemini::MODEL),
                 };
                 config.model_path = match config.asr_backend {
                     config::AsrBackend::Whisper => config::Config::default().model_path,
                     config::AsrBackend::Qwen3 => qwen::model_path(),
+                    config::AsrBackend::Gemini => gemini::MODEL.into(),
                 };
             }
             if args.iter().any(|arg| arg == "--no-noise-reduction") {
@@ -49,6 +55,11 @@ fn main() -> gtk::glib::ExitCode {
                     .into();
             }
             if let Some(index) = args.iter().position(|arg| arg == "--model") {
+                if config.asr_backend == config::AsrBackend::Gemini {
+                    anyhow::bail!(
+                        "Gemini model dosyası kullanmaz. Yerel dosya için --backend whisper seçin."
+                    );
+                }
                 config.model_path = args
                     .get(index + 1)
                     .ok_or_else(|| anyhow::anyhow!("Model yolu gerekli"))?
@@ -75,6 +86,7 @@ fn main() -> gtk::glib::ExitCode {
         let args = command.arguments();
         let background = args.iter().any(|a| a == "--background");
         if app.windows().is_empty() {
+            diagnostics::init();
             ui::build(app, background);
         } else if !background {
             app.activate();

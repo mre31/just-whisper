@@ -1,6 +1,6 @@
 use crate::{
     config::HotkeyMode,
-    engine::{self, Controller, Event},
+    engine::{Controller, Event},
 };
 use anyhow::{Context, Result};
 use evdev::{Device, EventType, KeyCode};
@@ -39,7 +39,8 @@ impl AltGr {
     }
 
     fn key(&mut self, device: usize, key: u16, value: i32, locked: bool) -> Option<Action> {
-        if value != 0 && value != 1 {
+        // Some mice also advertise keyboard capabilities.
+        if (0x100..=0x15f).contains(&key) || (value != 0 && value != 1) {
             return None;
         }
         let keys = self.held.entry(device).or_default();
@@ -50,6 +51,12 @@ impl AltGr {
         };
         if !changed {
             return None;
+        }
+        if key == RIGHT_ALT {
+            trace!(
+                "altgr.edge down={} device={device} locked={locked}",
+                value == 1
+            );
         }
         if !self.right_alt_held() {
             self.blocked = false;
@@ -65,6 +72,9 @@ impl AltGr {
                 .values()
                 .any(|keys| keys.iter().any(|key| *key != RIGHT_ALT))
         {
+            if !self.blocked {
+                trace!("altgr.blocked locked={locked} active={}", self.recording);
+            }
             self.blocked = true;
             return self.cancel();
         }
@@ -97,9 +107,25 @@ impl AltGr {
     }
 }
 
+// keyd relays our own paste keys as keyboard input. Continue processing all
+// releases, even during injection, to clear previously held physical keys.
+fn paste_echo(remapped: bool, sending: bool, code: u16, value: i32) -> bool {
+    remapped
+        && sending
+        && value == 1
+        && [
+            KeyCode::KEY_LEFTCTRL,
+            KeyCode::KEY_LEFTSHIFT,
+            KeyCode::KEY_V,
+        ]
+        .iter()
+        .any(|key| key.code() == code)
+}
+
 struct Keyboard {
     id: usize,
     path: PathBuf,
+    remapped: bool,
     device: Device,
 }
 
@@ -148,7 +174,10 @@ pub fn run(
                         continue;
                     }
                     if let Ok(Some(device)) = open_keyboard(&path) {
+                        let remapped = device.name().is_some_and(|name| name.starts_with("keyd "));
+                        trace!("keyboard.add id={next_id} remapped={remapped}");
                         keyboards.push(Keyboard {
+                            remapped,
                             id: next_id,
                             path,
                             device,
@@ -187,6 +216,7 @@ pub fn run(
             if altgr.cancel().is_some() {
                 controller.cancel();
             }
+            trace!("keyboard.poll_error");
             return Err(error).context("Klavye olayları okunamadı");
         }
         if *modes.borrow() != Some(HotkeyMode::RightAlt) || modes.has_changed().is_err() {
@@ -208,6 +238,14 @@ pub fn run(
                         if event.event_type() != EventType::KEY {
                             continue;
                         }
+                        if paste_echo(
+                            keyboard.remapped,
+                            crate::output::SENDING_CHORD.load(Ordering::SeqCst),
+                            event.code(),
+                            event.value(),
+                        ) {
+                            continue;
+                        }
                         let action = altgr.key(
                             keyboard.id,
                             event.code(),
@@ -216,9 +254,7 @@ pub fn run(
                         );
                         match action {
                             Some(Action::Start) => {
-                                if controller.phase.load(Ordering::SeqCst) == engine::IDLE {
-                                    controller.start();
-                                } else {
+                                if !controller.start() {
                                     altgr.recording = false;
                                     altgr.blocked = true;
                                 }
@@ -235,6 +271,7 @@ pub fn run(
         }
         for index in removed.into_iter().rev() {
             let keyboard = keyboards.remove(index);
+            trace!("keyboard.removed id={}", keyboard.id);
             if altgr.remove(keyboard.id).is_some() {
                 controller.cancel();
             }
@@ -323,6 +360,31 @@ mod tests {
         assert_eq!(state.key(0, RIGHT_ALT, 1, false), None);
         assert_eq!(state.key(0, RIGHT_ALT, 0, false), Some(Action::Stop));
         assert_eq!(state.key(0, RIGHT_ALT, 0, false), None);
+    }
+
+    #[test]
+    fn only_our_remapped_paste_key_downs_are_filtered() {
+        for key in [
+            KeyCode::KEY_LEFTCTRL,
+            KeyCode::KEY_LEFTSHIFT,
+            KeyCode::KEY_V,
+        ] {
+            assert!(paste_echo(true, true, key.code(), 1));
+            assert!(!paste_echo(true, true, key.code(), 0));
+            assert!(!paste_echo(true, false, key.code(), 1));
+            assert!(!paste_echo(false, true, key.code(), 1));
+        }
+        assert!(!paste_echo(true, true, RIGHT_ALT, 1));
+        assert!(!paste_echo(true, true, KeyCode::KEY_Q.code(), 1));
+    }
+
+    #[test]
+    fn mouse_buttons_do_not_interrupt_a_hold() {
+        let mut state = AltGr::default();
+        assert_eq!(state.key(1, KeyCode::BTN_LEFT.code(), 1, false), None);
+        assert_eq!(state.key(0, RIGHT_ALT, 1, false), Some(Action::Start));
+        assert_eq!(state.key(1, KeyCode::BTN_RIGHT.code(), 1, false), None);
+        assert_eq!(state.key(0, RIGHT_ALT, 0, false), Some(Action::Stop));
     }
 
     #[test]
