@@ -14,7 +14,9 @@ export function markdownToPango(raw) {
 
 /**
  * Renders a paragraph and lists the clickable spans in it as
- * `{text, target}`: web links, and file or folder paths.
+ * `{text, target, start, end}`: web links, and file or folder paths.
+ * `start` and `end` index the rendered text (markup without tags), so two
+ * links with the same label each keep their own target.
  */
 export function renderMarkdown(raw) {
     const links = [];
@@ -41,7 +43,44 @@ export function renderMarkdown(raw) {
 
         return prefix + formatInline(work, links);
     });
-    return {markup: formatted.join('\n'), links};
+    return locateLinks(formatted.join('\n'), links);
+}
+
+// formatInline wraps each link as LINK_OPEN index LINK_MID markup LINK_CLOSE.
+const LINK_OPEN = '\u0001';
+const LINK_MID = '\u0002';
+const LINK_CLOSE = '\u0003';
+
+function locateLinks(marked, links) {
+    let markup = '';
+    let offset = 0;
+    const open = [];
+    for (let i = 0; i < marked.length;) {
+        const char = marked[i];
+        if (char === LINK_OPEN) {
+            const mid = marked.indexOf(LINK_MID, i);
+            open.push(links[Number(marked.slice(i + 1, mid))]);
+            open.at(-1).start = offset;
+            i = mid + 1;
+        } else if (char === LINK_CLOSE) {
+            open.pop().end = offset;
+            i++;
+        } else if (char === '<') {
+            const close = marked.indexOf('>', i) + 1;
+            markup += marked.slice(i, close);
+            i = close;
+        } else if (char === '&') {
+            const close = marked.indexOf(';', i) + 1;
+            markup += marked.slice(i, close);
+            offset++;
+            i = close;
+        } else {
+            markup += char;
+            offset++;
+            i++;
+        }
+    }
+    return {markup, links};
 }
 
 const LINK_COLOR = '#9ac6ff';
@@ -63,15 +102,19 @@ function trimTrailing(text) {
 
 function formatInline(text, links = []) {
     const tokens = [];
-    const hold = markup => {
+    const hold = (markup, link = null) => {
+        if (link) {
+            links.push(link);
+            markup = `${LINK_OPEN}${links.length - 1}${LINK_MID}${markup}${LINK_CLOSE}`;
+        }
         tokens.push(markup);
         return `\u0000T${tokens.length - 1}\u0000`;
     };
 
     let work = text.replace(/`([^`\n]+)`/g, (_m, code) => {
         if (isPath(code)) {
-            links.push({text: code, target: code.trim()});
-            return hold(`<span font_family="monospace" background="#1a202c" foreground="${LINK_COLOR}" underline="single"> ${escapePango(code)} </span>`);
+            return hold(`<span font_family="monospace" background="#1a202c" foreground="${LINK_COLOR}" underline="single"> ${escapePango(code)} </span>`,
+                {text: code, target: code.trim()});
         }
         return hold(`<span font_family="monospace" background="#1a202c" foreground="#bcd7ff"> ${escapePango(code)} </span>`);
     });
@@ -79,8 +122,7 @@ function formatInline(text, links = []) {
     work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, target) => {
         if (!isTarget(target))
             return match;
-        links.push({text: label, target});
-        return hold(`<span foreground="${LINK_COLOR}">${escapePango(label)}</span>`);
+        return hold(`<span foreground="${LINK_COLOR}">${escapePango(label)}</span>`, {text: label, target});
     });
 
     // Bare web addresses and absolute paths.
@@ -91,9 +133,9 @@ function formatInline(text, links = []) {
                 return match;
             if (!isTarget(target))
                 return match;
-            links.push({text: target, target});
             const rest = found.slice(target.length);
-            return `${lead}${hold(`<span foreground="${LINK_COLOR}" underline="single">${escapePango(target)}</span>`)}${rest}`;
+            return `${lead}${hold(`<span foreground="${LINK_COLOR}" underline="single">${escapePango(target)}</span>`,
+                {text: target, target})}${rest}`;
         });
 
     work = escapePango(work);

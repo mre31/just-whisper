@@ -81,4 +81,17 @@ check(JSON.stringify(targets) === JSON.stringify([
 check(links.find(l => l.target.startsWith('https://unsplash')).text === 'Unsplash', 'Link label');
 check(!isPath('/usr/bin/ls -la') && !isPath('/tmp/a; rm x') && isPath('~/Belgeler'), 'Path heuristics');
 check(renderMarkdown('[x](javascript:alert(1))').links.length === 0, 'Only web and file targets');
+// Each link keeps its own span, even when labels repeat.
+const twice = renderMarkdown('**Bak:** [burada](https://one.example) & [burada](https://two.example), ' +
+    'burada değil. `~/Belgeler` ve <b>');
+const [, , plain] = Pango.parse_markup(twice.markup, -1, '\0');
+check(twice.links.length === 3, `Repeated links: ${JSON.stringify(twice.links)}`);
+for (const link of twice.links)
+    check(plain.slice(link.start, link.end).trim() === link.text, `Span of ${link.target} in "${plain}"`);
+const [one, two] = ['https://one.example', 'https://two.example']
+    .map(target => twice.links.find(l => l.target === target));
+check(one.start < two.start && plain.lastIndexOf('burada', plain.indexOf('değil')) > two.end - 1,
+    'Second label opens its own target');
+check(!twice.links.some(l => plain.indexOf('burada değil') >= l.start &&
+    plain.indexOf('burada değil') < l.end), 'Unlinked repeat of a label stays plain');
 console.log('Markdown OK');

@@ -15,6 +15,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub const MAX_IMAGES: usize = 4;
@@ -263,17 +264,26 @@ fn decode(key: &str, data: &[u8]) -> Result<Pixels> {
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
     let path = dir.join(format!("{:016x}-{width}x{height}.rgba", hasher.finish()));
-    let partial = path.with_extension("part");
+    // Two turns can fetch the same image at once. Each writes its own file,
+    // and the atomic rename leaves one complete copy in place.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let partial = path.with_extension(format!(
+        "{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&partial)
         .context("Görsel kaydedilemedi")?;
-    file.write_all(&packed)?;
+    let written = file.write_all(&packed);
     drop(file);
-    fs::rename(&partial, &path)?;
+    if let Err(error) = written.and_then(|()| fs::rename(&partial, &path)) {
+        let _ = fs::remove_file(&partial);
+        return Err(error).context("Görsel kaydedilemedi");
+    }
     Ok(Pixels {
         path,
         width,
@@ -614,6 +624,47 @@ mod tests {
         .unwrap();
         assert!(fetch(svg.to_str().unwrap()).is_err());
         let _ = fs::remove_file(pixels.path);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_fetches_of_one_image_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("jw-images-race-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("same.png");
+        let pixbuf =
+            gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 900, 700).unwrap();
+        pixbuf.fill(0xcc3366ff);
+        pixbuf.savev(&png, "png", &[]).unwrap();
+        let url = png.to_str().unwrap().to_owned();
+        let results: Vec<_> = (0..8)
+            .map(|_| {
+                let url = url.clone();
+                std::thread::spawn(move || fetch(&url))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        let path = results[0].as_ref().unwrap().path.clone();
+        for result in &results {
+            assert_eq!(result.as_ref().unwrap().path, path);
+        }
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 900 * 700 * 4);
+        assert!(
+            bytes
+                .chunks(4)
+                .all(|pixel| pixel == [0xcc, 0x33, 0x66, 0xff])
+        );
+        let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+        let leftovers = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&stem) && name.ends_with(".part"))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = fs::remove_file(path);
         let _ = fs::remove_dir_all(dir);
     }
 

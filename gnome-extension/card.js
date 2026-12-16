@@ -128,8 +128,10 @@ function setCursor(actor, pointer) {
 function setMarkup(label, markup, fallback) {
     try {
         label.clutter_text.set_markup(markup);
+        return true;
     } catch {
         label.set_text(fallback);
+        return false;
     }
 }
 
@@ -1323,8 +1325,8 @@ export class AssistantCard {
                 setMarkup(entry.label, highlightCode(block.raw, block.lang), block.raw);
             } else {
                 const {markup, links} = renderMarkdown(block.raw);
-                entry.links = links;
-                setMarkup(entry.label, markup, block.raw);
+                // Link spans index the rendered markup, not the raw fallback.
+                entry.links = setMarkup(entry.label, markup, block.raw) ? links : [];
             }
         }
     }
@@ -1373,18 +1375,11 @@ export class AssistantCard {
         const [inside, index] = layout.xy_to_index(localX * Pango.SCALE, localY * Pango.SCALE);
         if (!inside)
             return null;
-        // Pango gives a UTF-8 byte offset. Links are found by their text.
-        const plain = text.get_text();
-        const bytes = new TextEncoder().encode(plain);
+        // Pango gives a UTF-8 byte offset; link spans count UTF-16 units.
+        const bytes = new TextEncoder().encode(text.get_text());
         const position = new TextDecoder().decode(bytes.slice(0, index)).length;
-        for (const link of entry.links) {
-            for (let from = plain.indexOf(link.text); from >= 0;
-                from = plain.indexOf(link.text, from + link.text.length)) {
-                if (position >= from && position < from + link.text.length)
-                    return link.target;
-            }
-        }
-        return null;
+        const link = entry.links.find(({start, end}) => position >= start && position < end);
+        return link?.target ?? null;
     }
 
     _createImageBlock() {

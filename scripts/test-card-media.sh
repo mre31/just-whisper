@@ -31,7 +31,7 @@ export default class MediaTest extends Extension {
         const image = GLib.getenv('JW_TEST_IMAGE');
         const dir = GLib.getenv('JW_TEST_DIR');
         const url = 'https://example.com/kedi.jpg';
-        const answer = `Klasör: \`${dir}\` ve [kaynak](https://example.org/sayfa) burada.\n\n` +
+        const answer = `Klasör: \`${dir}\` ve [kaynak](https://example.org/sayfa) burada, [kaynak](https://example.net/iki).\n\n` +
             `![Uyuyan kedi](${url})\n\nSon satır.`;
         const turn = {id: 1, question: 'Kedi resmi göster', answer,
             images: [{url, state: 'loading', path: null, width: 0, height: 0}]};
@@ -40,10 +40,10 @@ export default class MediaTest extends Extension {
             resolve();
             return GLib.SOURCE_REMOVE;
         }));
-        const at = (entry, text) => {
+        const at = (entry, text, last = false) => {
             // Stage coordinates of the middle of the first character of `text`.
             const clutterText = entry.label.clutter_text;
-            const offset = clutterText.text.indexOf(text);
+            const offset = last ? clutterText.text.lastIndexOf(text) : clutterText.text.indexOf(text);
             if (offset < 0)
                 throw new Error(`"${text}" missing from ${clutterText.text}`);
             const bytes = new TextEncoder().encode(clutterText.text.slice(0, offset)).length;
@@ -64,9 +64,11 @@ export default class MediaTest extends Extension {
                 throw new Error('No loading placeholder');
             const dirLink = card._linkAt(text, at(text, dir));
             const webLink = card._linkAt(text, at(text, 'kaynak'));
+            const second = card._linkAt(text, at(text, 'kaynak', true));
             const plain = card._linkAt(text, at(text, 'Klasör'));
-            if (dirLink !== dir || webLink !== 'https://example.org/sayfa' || plain !== null)
-                throw new Error(`Link hits: ${dirLink}, ${webLink}, ${plain}`);
+            if (dirLink !== dir || webLink !== 'https://example.org/sayfa' ||
+                second !== 'https://example.net/iki' || plain !== null)
+                throw new Error(`Link hits: ${dirLink}, ${webLink}, ${second}, ${plain}`);
 
             turn.images = [{url, state: 'ready', path: image, width: 300, height: 200}];
             show();
