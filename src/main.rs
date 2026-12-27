@@ -9,6 +9,7 @@ mod evdev_hotkey;
 mod gemini;
 mod hotkey;
 mod images;
+mod mic_guard;
 mod models;
 mod noise;
 mod output;

@@ -58,7 +58,7 @@ pub struct Turn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssistantUpdate {
     ToolAccess {
-        generation: u64,
+        chat_id: u64,
         approved: bool,
     },
     Activity {
@@ -87,6 +87,7 @@ enum WorkerCommand {
         effort: String,
     },
     Ask {
+        chat_id: u64,
         generation: u64,
         question: String,
         screen: Option<u64>,
@@ -148,6 +149,7 @@ pub type Capture = Arc<dyn Fn(u64) -> Result<Shot> + Send + Sync>;
 pub struct Assistant {
     sender: Sender<WorkerCommand>,
     generation: Arc<AtomicU64>,
+    chat_id: Arc<AtomicU64>,
     children: Arc<Children>,
 }
 
@@ -195,6 +197,7 @@ impl Assistant {
         Self {
             sender,
             generation,
+            chat_id: Arc::new(AtomicU64::new(0)),
             children,
         }
     }
@@ -216,6 +219,7 @@ impl Assistant {
             self.children.search.stop();
         }
         let _ = self.sender.send(WorkerCommand::Ask {
+            chat_id: self.chat_id(),
             generation,
             question,
             screen,
@@ -225,7 +229,12 @@ impl Assistant {
         generation
     }
 
+    pub fn chat_id(&self) -> u64 {
+        self.chat_id.load(Ordering::SeqCst)
+    }
+
     pub fn reset(&self) {
+        self.chat_id.fetch_add(1, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.children.stop();
         let _ = self.sender.send(WorkerCommand::Reset);
@@ -596,6 +605,7 @@ impl Reply {
 }
 
 struct Request<'a> {
+    chat_id: u64,
     generation: u64,
     counter: &'a AtomicU64,
     updates: &'a Sender<AssistantUpdate>,
@@ -776,7 +786,7 @@ impl Chat {
     fn set_approval(&mut self, turn: &Request, approved: bool) {
         self.approved = approved;
         let _ = turn.updates.send(AssistantUpdate::ToolAccess {
-            generation: turn.generation,
+            chat_id: turn.chat_id,
             approved,
         });
     }
@@ -848,6 +858,7 @@ fn run_worker(
                 let _ = chat.search_session(&model, &effort);
             }
             WorkerCommand::Ask {
+                chat_id,
                 generation,
                 question,
                 screen,
@@ -855,6 +866,7 @@ fn run_worker(
                 effort,
             } => {
                 let turn = Request {
+                    chat_id,
                     generation,
                     counter: &generation_counter,
                     updates: &updates,

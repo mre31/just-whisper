@@ -9,7 +9,7 @@ use crate::{
     tray::TrayIcon,
 };
 use gtk::{
-    cairo,
+    cairo, gio,
     glib::{self, variant::ToVariant},
     prelude::*,
 };
@@ -23,7 +23,8 @@ use std::{
 const CSS: &str = include_str!("style.css");
 const RETENTION_SECONDS: &[u64] = &[0, 60, 300, 600, 1800];
 const ASSISTANT_MODELS: &[(&str, &str)] = &[
-    ("gemini-4-hydrogen", "Gemini 4 Hydrogen (Hızlı)"),
+    ("gemini-helium", "Gemini Helium (Hızlı)"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
     ("gemini-4-neon", "Gemini 4 Neon"),
     ("gemini-4-carbon", "Gemini 4 Carbon"),
 ];
@@ -148,7 +149,7 @@ const PAGES: &[(&str, &str, &str, &str)] = &[
         "dictation",
         "Dikte",
         "input-keyboard-symbolic",
-        "kısayol tuş altgr klavye yapıştırma çıktı asistan arama hydrogen neon terminal onay antigravity",
+        "kısayol tuş altgr klavye yapıştırma çıktı asistan arama helium hydrogen neon terminal onay antigravity",
     ),
     (
         "model",
@@ -160,7 +161,7 @@ const PAGES: &[(&str, &str, &str, &str)] = &[
         "audio",
         "Ses",
         "audio-volume-high-symbolic",
-        "gürültü azaltma mikrofon deepfilternet",
+        "gürültü azaltma mikrofon deepfilternet gizlilik sessize diğer uygulamalar toplantı",
     ),
     (
         "performance",
@@ -196,6 +197,7 @@ struct SettingsUi {
     search: gtk::SearchEntry,
     drawing: gtk::DrawingArea,
     phase_label: gtk::Label,
+    mic_status: gtk::Label,
     shortcut: gtk::Label,
     status: gtk::Label,
     backend_label: gtk::Label,
@@ -213,6 +215,7 @@ struct SettingsUi {
     retention: gtk::DropDown,
     noise_reduction: gtk::Switch,
     system_volume: gtk::Scale,
+    mute_other_apps: gtk::Switch,
     gpu: gtk::Switch,
     overlay: gtk::Switch,
     language: gtk::DropDown,
@@ -287,6 +290,11 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
     sidebar_status.add_css_class("sidebar-status");
     let phase_label = label("Hazır", "phase-label");
     sidebar_status.append(&phase_label);
+    let mic_status = label("", "status");
+    mic_status.set_wrap(true);
+    mic_status.set_max_width_chars(23);
+    mic_status.set_visible(false);
+    sidebar_status.append(&mic_status);
     let drawing = gtk::DrawingArea::builder()
         .content_width(190)
         .content_height(56)
@@ -398,7 +406,7 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
     assistant_model.set_sensitive(initial.assistant_enabled);
     assistant_card.append(&row(
         "Asistan modeli",
-        "Hızlı yanıt ve web araması için varsayılan Hydrogen önerilir.",
+        "Hızlı yanıt ve web araması için varsayılan Helium önerilir.",
         &assistant_model,
     ));
     let effort_labels: Vec<&str> = ASSISTANT_EFFORTS.iter().map(|(_, title)| *title).collect();
@@ -593,6 +601,14 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         "%100 mevcut düzeyi korur, %0 sesi kapatır. Tuşu bırakınca önceki düzey geri yüklenir.",
         &volume_control,
     ));
+    let mute_other_apps = gtk::Switch::builder()
+        .active(initial.mute_other_apps)
+        .build();
+    audio_card.append(&row(
+        "Konuşurken diğer uygulamaları sustur",
+        "Desteklenen mikrofon akışlarını susturmayı dener. Konuşmadan önce göstergenin hazır olmasını bekleyin.",
+        &mute_other_apps,
+    ));
     audio.append(&audio_card);
 
     let performance = page(&stack, "performance", "Performans");
@@ -783,6 +799,7 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         &startup,
         &lazy,
         &noise_reduction,
+        &mute_other_apps,
         &gpu,
         &overlay,
         &assistant_enabled,
@@ -805,6 +822,7 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         search,
         drawing,
         phase_label,
+        mic_status,
         shortcut,
         status,
         backend_label,
@@ -822,6 +840,7 @@ fn settings_ui(app: &gtk::Application, initial: &Config, startup_enabled: bool) 
         retention,
         noise_reduction,
         system_volume,
+        mute_other_apps,
         gpu,
         overlay,
         language,
@@ -1117,6 +1136,81 @@ impl ModelManager {
 }
 
 #[derive(Default)]
+struct MicProtection {
+    take: Option<(u64, crate::mic_guard::State)>,
+    restore_pending: bool,
+}
+
+impl MicProtection {
+    fn update(&mut self, id: u64, state: crate::mic_guard::State) {
+        use crate::mic_guard::State;
+        match state {
+            State::Preparing => self.take = Some((id, state)),
+            // Once there was a gap, don't let a later scan imply the whole
+            // take was protected. Clear that warning only when this take ends.
+            State::Active if self.take == Some((id, State::Preparing)) => {
+                self.take = Some((id, state))
+            }
+            State::Unavailable if self.take.is_some_and(|(take, _)| take == id) => {
+                self.take = Some((id, state))
+            }
+            State::Off if self.take.is_some_and(|(take, _)| take == id) => self.take = None,
+            State::RestorePending => self.restore_pending = true,
+            State::Restored => self.restore_pending = false,
+            _ => {}
+        }
+    }
+
+    fn text(&self) -> &'static str {
+        use crate::mic_guard::State;
+        match self.take.map(|(_, state)| state) {
+            Some(State::Preparing) => "Mikrofon koruması hazırlanıyor. Bekleyin.",
+            Some(State::Active) => "Mikrofon koruması hazır",
+            Some(State::Unavailable) => {
+                "Mikrofon koruması sağlanamadı. Diğer uygulamalar sizi duyabilir."
+            }
+            _ if self.restore_pending => {
+                "Bazı uygulamaların mikrofonu hâlâ sessiz. Yeniden deneniyor."
+            }
+            _ => "",
+        }
+    }
+
+    fn warning(&self) -> Option<(u64, &'static str)> {
+        match self.take {
+            Some((take, crate::mic_guard::State::Unavailable)) => Some((take, self.text())),
+            None if self.restore_pending => Some((0, self.text())),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mic_protection_warning_survives_later_scan_but_not_a_new_take() {
+    use crate::mic_guard::State;
+    let mut protection = MicProtection::default();
+    protection.update(1, State::Preparing);
+    assert!(protection.text().contains("Bekleyin"));
+    protection.update(1, State::Unavailable);
+    assert!(protection.warning().unwrap().1.contains("duyabilir"));
+    protection.update(1, State::Active);
+    assert_eq!(protection.warning().map(|(id, _)| id), Some(1));
+    protection.update(1, State::Off);
+    protection.update(1, State::Unavailable); // delayed worker event
+    assert!(protection.warning().is_none());
+    protection.update(2, State::Preparing);
+    protection.update(1, State::Off);
+    protection.update(2, State::Active);
+    assert_eq!(protection.text(), "Mikrofon koruması hazır");
+    protection.update(2, State::Off);
+    protection.update(0, State::RestorePending);
+    assert_eq!(protection.warning().map(|(id, _)| id), Some(0));
+    protection.update(0, State::Restored);
+    assert!(protection.text().is_empty());
+}
+
+#[derive(Default)]
 struct Visual {
     phase: u8,
     assistant_mode: bool,
@@ -1227,6 +1321,7 @@ pub fn build(app: &gtk::Application, background: bool) {
         window,
         drawing,
         phase_label,
+        mic_status,
         shortcut,
         status,
         backend_label,
@@ -1235,6 +1330,7 @@ pub fn build(app: &gtk::Application, background: bool) {
         retention,
         noise_reduction,
         system_volume,
+        mute_other_apps,
         gpu,
         overlay,
         language,
@@ -1307,6 +1403,7 @@ pub fn build(app: &gtk::Application, background: bool) {
             use_gpu: gpu.is_active(),
             noise_reduction: noise_reduction.is_active(),
             system_volume_percent: system_volume.value().round() as u8,
+            mute_other_apps: mute_other_apps.is_active(),
             hotkey_mode: if hotkey_mode.selected() == 0 {
                 HotkeyMode::RightAlt
             } else {
@@ -1397,7 +1494,7 @@ pub fn build(app: &gtk::Application, background: bool) {
         assistant_signals.borrow_mut().take();
         tray_shutdown.shutdown();
         h.shutdown();
-        c.shutdown();
+        c.shutdown_and_wait();
         keepalive.borrow_mut().take();
     });
 
@@ -1414,6 +1511,10 @@ pub fn build(app: &gtk::Application, background: bool) {
         model_manager.model_choice.notify("selected");
     }
     let displayed_phase = Cell::new(u8::MAX);
+    let mut protection = MicProtection::default();
+    let mut displayed_mic = "";
+    let mut notified_mic = None;
+    let app = app.clone();
     glib::timeout_add_local(Duration::from_millis(33), move || {
         let mut words = None;
         let mut latest_card = None;
@@ -1472,6 +1573,7 @@ pub fn build(app: &gtk::Application, background: bool) {
                     }
                     latest_card = Some(card);
                 }
+                Event::MicGuard(take, state) => protection.update(take, state),
                 Event::Preview(id, text) => words = Some((id, text)),
                 Event::Done(text) => {
                     words = None;
@@ -1583,6 +1685,41 @@ pub fn build(app: &gtk::Application, background: bool) {
             drawing.queue_draw();
         }
         tick.set(tick.get() + 1);
+        let mic_message = protection.text();
+        let mic_changed = displayed_mic != mic_message;
+        if mic_changed {
+            displayed_mic = mic_message;
+            mic_status.set_text(mic_message);
+            mic_status.set_visible(!mic_message.is_empty());
+        }
+        let warning = protection.warning();
+        if warning.map(|(take, _)| take) != notified_mic {
+            notified_mic = warning.map(|(take, _)| take);
+            if let Some((_, message)) = warning {
+                let notice = gio::Notification::new("Just Whisper · Mikrofon");
+                notice.set_body(Some(message));
+                notice.set_priority(gio::NotificationPriority::High);
+                app.send_notification(Some("mic-guard"), &notice);
+            } else {
+                app.withdraw_notification("mic-guard");
+            }
+        }
+        if (mic_changed || tick.get().is_multiple_of(30))
+            && let Some(bus) = &bus
+        {
+            let message = if saved.borrow().overlay {
+                mic_message
+            } else {
+                ""
+            };
+            let _ = bus.emit_signal(
+                None,
+                OBJECT_PATH,
+                OVERLAY_IFACE,
+                "MicProtection",
+                Some(&(message, warning.is_some()).to_variant()),
+            );
+        }
         if phase_changed || v.phase != engine::IDLE || tick.get().is_multiple_of(30) {
             let state = if !saved.borrow().overlay {
                 "hidden"

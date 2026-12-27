@@ -65,7 +65,7 @@ Her sohbet, ayarlardaki modelle başlar. Bu [özel ajanın](https://antigravity.
 
 - **Onay vermek için** kartın altındaki “Onaylıyorum” düğmesine tıklayın veya “Onaylıyorum” deyin. “Reddet” düğmesi, “Reddet” veya “Hayır” demek bekleyen işlemi iptal eder. Başka bir soru da önceki onay isteğini geçersiz kılar.
 - **İlk istekte onay vermek için** “Onaylıyorum, masaüstünde Notlar klasörü oluştur” gibi açık bir onay cümlesi kullanın. Onay ifadesi ayrı bir cümle ya da virgülle ayrılmış bir bölüm olarak algılanmazsa asistan tekrar sorabilir.
-- **İzni geri almak için** imleci kartın üzerine getirip sağ üstte beliren anahtar simgesine tıklayın ya da “Yetkileri geri alıyorum” veya “Normal sohbete dön” deyin. Neon durur ve önceki konuşmanızla normal sohbete (varsayılan Hydrogen) dönersiniz. Bir sonraki işlem için yeniden onay gerekir. Tamamlanmış değişiklikler geri alınmaz.
+- **İzni geri almak için** imleci kartın üzerine getirip sağ üstte beliren anahtar simgesine tıklayın ya da “Yetkileri geri alıyorum” veya “Normal sohbete dön” deyin. Neon durur ve önceki konuşmanızla normal sohbete (varsayılan Helium) dönersiniz. Bir sonraki işlem için yeniden onay gerekir. Tamamlanmış değişiklikler geri alınmaz.
 - **Sohbeti kapatmak için** tek kısa basın, sağ tıklayın veya × düğmesini kullanın. Yeni sohbet önceki izin ve bağlamı devralmaz.
 
 İşlem sırasında Neon her adımı “Dosyanın içeriğini doğruluyorum.” gibi kısa bir cümleyle anlatır. Bu cümleler son yanıta ve kopyalanan metne eklenmez. Neon bir adım için açıklama göndermezse kartta işlem türü ve varsa gösterilebilen ayrıntılar görünür.
@@ -80,7 +80,7 @@ Adını söylemeden bir şeyi işaret ettiğinizde de ekran görüntüsü alın�
 
 Görüntüyü GNOME eklentisi alır. Etkin pencerenin bulunduğu monitör yakalanır; asistan kartı ve kapsül görüntüye girmez. Görüntü küçülerek karta uçar ve sorunun yanında küçük bir resim olarak kalır. Görüntü diske yazılmaz. Eklenti, görüntüyü yalnızca uygulamanın kendi oturum veri yolu adını (`io.github.justwhisper.App`) taşıyan sürece verir; başka süreçlerin isteğini reddeder.
 
-Görüntü en fazla 2560 piksel genişliğe küçültülür ve JPEG olarak yalnızca o soruyla birlikte Hydrogen’e gönderilir. Böylece Antigravity üzerinden Google’a ulaşır. Hydrogen görüntüyü araç kullanmadan doğrudan model girdisi olarak görür; dosya veya terminal erişimi yoktur. Bunun için ilk ajan `agy acp` (Agent Client Protocol) ile çalışır, çünkü Antigravity’nin `stream-json` girdisi yalnızca metin kabul eder. Bir işlem ekrandaki bilgiye dayanıyorsa Hydrogen ilgili ayrıntıları (dosya adı, hata metni gibi) Neon’a yazıyla iletir. Neon ekran görüntüsünü görmez.
+Görüntü en fazla 2560 piksel genişliğe küçültülür ve JPEG olarak yalnızca o soruyla birlikte Helium’a gönderilir. Böylece Antigravity üzerinden Google’a ulaşır. Helium görüntüyü araç kullanmadan doğrudan model girdisi olarak görür; dosya veya terminal erişimi yoktur. Bunun için ilk ajan `agy acp` (Agent Client Protocol) ile çalışır, çünkü Antigravity’nin `stream-json` girdisi yalnızca metin kabul eder. Bir işlem ekrandaki bilgiye dayanıyorsa Helium ilgili ayrıntıları (dosya adı, hata metni gibi) Neon’a yazıyla iletir. Neon ekran görüntüsünü görmez.
 
 Eklenti güncel değilse kartta “GNOME eklentisinin güncel sürümü gerekli” uyarısı görünür. Güncellemek için `bash scripts/reload-extension.sh` çalıştırın.
 
@@ -88,7 +88,7 @@ Eklenti güncel değilse kartta “GNOME eklentisinin güncel sürümü gerekli�
 
 Cevaplardaki kod blokları renklendirilmiş, eş aralıklı bir kutuda görünür. Kutunun **Kopyala** düğmesi yalnızca kodu panoya kopyalar.
 
-İki ajan da kartta görsel gösterebilir. Ajan bir görseli kendi satırında `![açıklama](adres)` olarak yazar; Hydrogen web görselleri, Neon bilgisayardaki dosyalar için. Adres bir web sayfasıysa sayfanın önizleme görseli (`og:image`) kullanılır. Görselleri Shell değil uygulama indirir ve çözer: yalnızca herkese açık IP adreslerine bağlanılır, yönlendirmeler tek tek denetlenir, SVG ve çok büyük görseller reddedilir. Görseller vekil sunucu (proxy) ayarlarını ve `~/.curlrc` dosyasını yok sayıp doğrudan bağlanır; vekil sunucu zorunlu olan ağlarda görseller yüklenmez. Çözülen görsel en fazla 1000 piksele küçültülüp `~/.cache/just-whisper/images/` altında ham piksel olarak tutulur ve kart kapanınca silinir. Görsele tıklamak kaynağını açar.
+İki ajan da kartta görsel gösterebilir. Ajan bir görseli kendi satırında `![açıklama](adres)` olarak yazar; Helium web görselleri, Neon bilgisayardaki dosyalar için. Adres bir web sayfasıysa sayfanın önizleme görseli (`og:image`) kullanılır. Görselleri Shell değil uygulama indirir ve çözer: yalnızca herkese açık IP adreslerine bağlanılır, yönlendirmeler tek tek denetlenir, SVG ve çok büyük görseller reddedilir. Görseller vekil sunucu (proxy) ayarlarını ve `~/.curlrc` dosyasını yok sayıp doğrudan bağlanır; vekil sunucu zorunlu olan ağlarda görseller yüklenmez. Çözülen görsel en fazla 1000 piksele küçültülüp `~/.cache/just-whisper/images/` altında ham piksel olarak tutulur ve kart kapanınca silinir. Görsele tıklamak kaynağını açar.
 
 Cevaptaki web bağlantıları, dosya ve klasör yolları tıklanabilir. Klasörler dosya yöneticisinde, dosyalar varsayılan uygulamayla açılır. Çalıştırılabilir dosyalar ve `.desktop` başlatıcıları çalıştırılmaz; yalnızca dosya yöneticisinde gösterilir. Neon, söz ettiği dosya ve klasörleri tam yol olarak yazar.
 
@@ -199,6 +199,23 @@ Uygulama [DeepFilterNet'in yerel Rust/Tract uygulamasını](https://github.com/R
 ## Tuş basılıyken sistem sesi
 
 Ayarlar > Ses bölümündeki slider, konuşma tuşu basılıyken sistem çıkış sesini mevcut düzeyin seçilen oranına indirir. %100 ses düzeyini değiştirmez, %0 sesi kapatır. Tuş bırakılınca veya kayıt iptal edilince önceki ses düzeyi ve sessiz durumu geri yüklenir. PipeWire için `wpctl`, yoksa PulseAudio uyumlu `pactl` kullanılır.
+
+## Konuşurken diğer uygulamaları susturma
+
+Ayarlar > Ses bölümündeki **Konuşurken diğer uygulamaları sustur** anahtarı varsayılan olarak açıktır. Dikte ya da asistan için tuş basılıyken Just Whisper, PipeWire’da algıladığı diğer mikrofon kayıtlarını sessize almayı dener. Konuşmadan önce “Mikrofon koruması hazır” göstergesini bekleyin. Uyarı görünürse diğer uygulamalar sizi duyabilir. Hazır durumu sadece son taramada algılanan akışlar içindir; bu özellik kesin bir gizlilik sınırı değildir. Kayıt bittiğinde geri açma hemen başlar. Mikrofonun kendisi kapanmaz.
+
+- Yalnızca algılanan mikrofon kaynaklarına bağlı kayıtlar sessize alınır. Çift yönlü ses aygıtlarında fiziksel kayıt çıkışı veya açıkça monitör olmayan çıkış kullanılır; masaüstü sesini kaydeden izleme akışları kapsam dışıdır.
+- İlk 160 ms içinde bırakılan asistan dokunuşları ve bu sürede iptal edilen AltGr tuş birleşimleri mikrofon korumasını başlatmaz. Kayıt göstergesi açıldığında koruma hazırlanır.
+- EasyEffects ve loopback gibi kendi ses aygıtını oluşturan araçlar susturulmaz. Bu araçların mikrofonu işleyip başka uygulamalara aktardığı sanal mikrofonu dinleyen uygulamalar ise susturulur.
+- Konuşma sırasında yeni açılan akışlar sonraki taramada fark edilir. Taramalar arasındaki bekleme yaklaşık çeyrek saniyedir; PipeWire komutları gecikirse daha uzun sürebilir.
+- Sizin elle sessize aldığınız kayıtlar olduğu gibi kalır.
+- Geri açma geçici olarak başarısız olursa arayüz uyarır ve tekrar denenir. Uygulama kayıt sırasında çökerse, geri açmayı bekleyen akışlar `$XDG_RUNTIME_DIR` içindeki kurtarma listesinden sonraki açılışta yeniden denenir.
+
+Bu özellik `pw-dump` ve `wpctl` kullanır. Kayıtların sessize alınıp geri açıldığını, gerçek mikrofon yerine sanal PipeWire aygıtlarıyla sınamak için:
+
+```sh
+cargo test real_listener_is_muted_and_restored -- --ignored --nocapture
+```
 
 ## Overlay
 

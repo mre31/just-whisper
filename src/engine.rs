@@ -1,10 +1,10 @@
 use crate::{
     assistant::{Assistant, AssistantUpdate, Turn, screen},
     audio::{self, AudioBuffer, Capture},
-    config::{AsrBackend, Config},
+    config::{AsrBackend, Config, HotkeyMode},
     diagnostics,
     gemini::{self, Session},
-    images,
+    images, mic_guard,
     noise::Processor,
     output,
     qwen::Qwen,
@@ -59,6 +59,7 @@ pub enum Event {
     Error(String),
     Recording(Arc<Mutex<AudioBuffer>>),
     Processing,
+    MicGuard(u64, mic_guard::State),
     Preview(u64, String),
     Done(String),
     Shortcut(String),
@@ -74,15 +75,34 @@ pub enum Event {
     AssistantCard(AssistantCardState),
 }
 
+#[derive(Clone, Copy)]
+struct KeyPress {
+    id: u64,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct KeyState {
+    last_id: u64,
+    held: Option<KeyPress>,
+}
+
+impl KeyState {
+    fn owns_phase(&self, dequeued: u64, take: Option<u64>) -> bool {
+        self.last_id == take.unwrap_or(dequeued)
+            && self.held.is_none_or(|press| Some(press.id) == take)
+    }
+}
+
 enum Command {
-    Start(Instant),
-    Stop(Instant),
+    Start(KeyPress),
+    Stop { press: u64, at: Instant },
     Cancel,
     DismissAssistant,
     AssistantDecision { id: u64, approve: bool },
     RevokeAssistant(u64),
     Configure(Config),
-    Shutdown,
+    Shutdown(Option<Sender<()>>),
 }
 
 #[derive(Clone)]
@@ -93,14 +113,18 @@ pub struct Controller {
     live: Arc<AtomicBool>,
     pressed: Arc<AtomicBool>,
     assistant_enabled: Arc<AtomicBool>,
-    pressed_at: Arc<Mutex<Option<Instant>>>,
+    keys: Arc<Mutex<KeyState>>,
     tap_max: Duration,
 }
 
 impl Controller {
     pub fn start(&self) -> bool {
-        // Live capture is serialized by the engine's command queue. Enqueue both
-        // edges even when the preceding release is still being handled.
+        let mut keys = self.keys.lock().unwrap();
+        if keys.held.is_some() {
+            return false;
+        }
+        // Keep both edges of an admitted press, even while the engine handles
+        // the previous take. Phase is for admission/display, not edge ownership.
         if self
             .phase
             .compare_exchange(IDLE, RECORDING, Ordering::SeqCst, Ordering::SeqCst)
@@ -110,39 +134,54 @@ impl Controller {
             trace!("press.busy");
             return false;
         }
-        let now = Instant::now();
-        *self.pressed_at.lock().unwrap() = Some(now);
+        keys.last_id += 1;
+        let press = KeyPress {
+            id: keys.last_id,
+            at: Instant::now(),
+        };
+        keys.held = Some(press);
         self.pressed.store(true, Ordering::SeqCst);
         trace!("press.queued");
-        self.sender.send(Command::Start(now)).is_ok()
+        if self.sender.send(Command::Start(press)).is_ok() {
+            true
+        } else {
+            keys.held = None;
+            self.pressed.store(false, Ordering::SeqCst);
+            self.phase.store(IDLE, Ordering::SeqCst);
+            false
+        }
     }
     pub fn stop(&self) {
+        let mut keys = self.keys.lock().unwrap();
+        let Some(press) = keys.held.take() else {
+            return;
+        };
         self.pressed.store(false, Ordering::SeqCst);
-        let now = Instant::now();
+        let at = Instant::now();
         let short_tap = self.assistant_enabled.load(Ordering::SeqCst)
             && !self.tap_max.is_zero()
-            && self
-                .pressed_at
-                .lock()
-                .unwrap()
-                .take()
-                .is_some_and(|since| now.saturating_duration_since(since) <= self.tap_max);
-        let next_phase = if short_tap { IDLE } else { PROCESSING };
-        if self.live.load(Ordering::SeqCst)
-            || self
-                .phase
-                .compare_exchange(RECORDING, next_phase, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        {
-            trace!("release.queued");
-            let _ = self.sender.send(Command::Stop(now));
+            && at.saturating_duration_since(press.at) <= self.tap_max;
+        if !self.live.load(Ordering::SeqCst) {
+            let next_phase = if short_tap { IDLE } else { PROCESSING };
+            let _ = self.phase.compare_exchange(
+                RECORDING,
+                next_phase,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
         }
+        trace!("release.queued");
+        let _ = self.sender.send(Command::Stop {
+            press: press.id,
+            at,
+        });
     }
     pub fn cancel(&self) {
         trace!("abort.request");
+        let mut keys = self.keys.lock().unwrap();
+        keys.held = None;
         self.abort.store(true, Ordering::SeqCst);
         self.pressed.store(false, Ordering::SeqCst);
-        *self.pressed_at.lock().unwrap() = None;
         let _ = self.sender.send(Command::Cancel);
     }
     pub fn revoke_assistant(&self, turn_id: u64) {
@@ -161,11 +200,26 @@ impl Controller {
         self.live.store(live, Ordering::SeqCst);
         self.assistant_enabled.store(assistant, Ordering::SeqCst);
     }
+    #[cfg(test)]
     pub fn shutdown(&self) {
+        self.request_shutdown(None);
+    }
+
+    pub fn shutdown_and_wait(&self) {
+        let (done, stopped) = mpsc::channel();
+        self.request_shutdown(Some(done));
+        // A stuck PipeWire session must not prevent quitting. Unrestored
+        // streams remain in the persisted recovery list for the next start.
+        let _ = stopped.recv_timeout(Duration::from_millis(2800));
+    }
+
+    fn request_shutdown(&self, done: Option<Sender<()>>) {
         trace!("abort.request");
+        let mut keys = self.keys.lock().unwrap();
+        keys.held = None;
         self.abort.store(true, Ordering::SeqCst);
         self.pressed.store(false, Ordering::SeqCst);
-        let _ = self.sender.send(Command::Shutdown);
+        let _ = self.sender.send(Command::Shutdown(done));
     }
 }
 
@@ -470,6 +524,19 @@ fn spawn_with_min_hold(
     )
 }
 
+fn finish_interrupted_question(card: &mut AssistantCardState, events: &Sender<Event>) {
+    if !card.visible {
+        return;
+    }
+    if card.turns.is_empty() {
+        *card = AssistantCardState::default();
+    } else {
+        card.phase = "ready".into();
+        card.activity = "Asistan".into();
+    }
+    let _ = events.send(Event::AssistantCard(card.clone()));
+}
+
 fn handle_assistant_transcript(
     result: Result<String>,
     card: &mut AssistantCardState,
@@ -553,7 +620,7 @@ fn handle_assistant_transcript(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_with_timing(
-    mut config: Config,
+    config: Config,
     events: Sender<Event>,
     capture_audio: impl Fn() -> Result<Capture> + Send + 'static,
     load_model: impl Fn(&Config, &Sender<Event>) -> Loading + Send + 'static,
@@ -562,10 +629,36 @@ fn spawn_with_timing(
     spawn_assistant: impl FnOnce(Sender<AssistantUpdate>) -> Assistant + Send + 'static,
     timing: Timing,
 ) -> Controller {
+    spawn_with_guard(
+        config,
+        events,
+        capture_audio,
+        load_model,
+        insert_text,
+        start_live,
+        spawn_assistant,
+        timing,
+        mic_guard::worker,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_guard(
+    mut config: Config,
+    events: Sender<Event>,
+    capture_audio: impl Fn() -> Result<Capture> + Send + 'static,
+    load_model: impl Fn(&Config, &Sender<Event>) -> Loading + Send + 'static,
+    insert_text: impl Fn(&str, &str, &dyn Fn() -> bool) -> Result<()> + Send + Sync + 'static,
+    start_live: impl Fn(&Config, Arc<AtomicBool>) -> Session + Send + 'static,
+    spawn_assistant: impl FnOnce(Sender<AssistantUpdate>) -> Assistant + Send + 'static,
+    timing: Timing,
+    spawn_guard: impl FnOnce(Sender<Event>) -> mic_guard::Control + Send + 'static,
+) -> Controller {
     let (sender, receiver) = mpsc::channel();
     let phase = Arc::new(AtomicU8::new(IDLE));
     let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pressed = Arc::new(AtomicBool::new(false));
+    let keys = Arc::new(Mutex::new(KeyState::default()));
     let controller = Controller {
         pressed: pressed.clone(),
         sender,
@@ -573,12 +666,21 @@ fn spawn_with_timing(
         abort: abort.clone(),
         live: Arc::new(AtomicBool::new(config.asr_backend == AsrBackend::Gemini)),
         assistant_enabled: Arc::new(AtomicBool::new(config.assistant_enabled)),
-        pressed_at: Arc::new(Mutex::new(None)),
+        keys: keys.clone(),
         tap_max: timing.tap_max,
     };
     thread::spawn(move || {
         let mut capture: Option<Capture> = None;
-        let mut capture_started: Option<Instant> = None;
+        let mut capture_press: Option<KeyPress> = None;
+        // Older takes may finish after another press was admitted. Do not let
+        // their finish path reset admission for the newer press.
+        let newest_dequeued = std::cell::Cell::new(0);
+        let settle_phase = |new_phase, take_press| {
+            let keys = keys.lock().unwrap();
+            if keys.owns_phase(newest_dequeued.get(), take_press) {
+                phase.store(new_phase, Ordering::SeqCst);
+            }
+        };
         let mut capture_mode = CaptureMode::Dictation;
         let mut capture_revealed = true;
         let mut pending_tap: Option<Instant> = None;
@@ -589,6 +691,20 @@ fn spawn_with_timing(
         let mut pending_assistant_stt: Option<Pending> = None;
         let mut pasting: Option<PasteJob> = None;
         let volume = system_volume::worker(events.clone());
+        let mic_guard = spawn_guard(events.clone());
+        let mut guarded = None;
+        let start_guard = |guarded: &mut Option<u64>, take| {
+            if guarded.replace(take) != Some(take) {
+                let _ = events.send(Event::MicGuard(take, mic_guard::State::Preparing));
+                mic_guard.set(take);
+            }
+        };
+        let stop_guard = |guarded: &mut Option<u64>| {
+            if let Some(take) = guarded.take() {
+                mic_guard.set(0);
+                let _ = events.send(Event::MicGuard(take, mic_guard::State::Off));
+            }
+        };
         let mut live_abort = Arc::new(AtomicBool::new(false));
         let mut resident = Resident::<Model>::default();
         let mut loading: Option<Loading> = None;
@@ -667,19 +783,19 @@ fn spawn_with_timing(
                 || pending_assistant_stt.is_some();
             let mut delta_dirty = false;
             while let Ok(update) = assistant_rx.try_recv() {
+                // Access belongs to the chat, not to the streamed answer. An
+                // interrupted follow-up must not hide an actual grant or revocation.
+                if let AssistantUpdate::ToolAccess { chat_id, approved } = update {
+                    if chat_id == assistant.chat_id() && assistant_card.tools_approved != approved {
+                        assistant_card.tools_approved = approved;
+                        let _ = events.send(Event::AssistantCard(assistant_card.clone()));
+                    }
+                    continue;
+                }
                 if assistant_recording_or_stt {
                     continue;
                 }
                 match update {
-                    AssistantUpdate::ToolAccess {
-                        generation,
-                        approved,
-                    } if Some(generation) == active_assistant_gen => {
-                        if assistant_card.tools_approved != approved {
-                            assistant_card.tools_approved = approved;
-                            let _ = events.send(Event::AssistantCard(assistant_card.clone()));
-                        }
-                    }
                     AssistantUpdate::Activity { generation, text }
                         if Some(generation) == active_assistant_gen =>
                     {
@@ -777,7 +893,7 @@ fn spawn_with_timing(
                     .unwrap_or_else(|_| Event::Error("Yapıştırma işlemi durdu".into()));
                 if !job.cancelled {
                     if capture.is_none() && pending.is_empty() && pending_assistant_stt.is_none() {
-                        phase.store(IDLE, Ordering::SeqCst);
+                        settle_phase(IDLE, None);
                         let _ = events.send(outcome);
                     } else if let Event::Error(_) = outcome {
                         let _ = events.send(outcome);
@@ -806,10 +922,20 @@ fn spawn_with_timing(
                         Command::DismissAssistant
                     } else if let Some(recording) = &capture {
                         if !capture_revealed
-                            && capture_started
-                                .is_some_and(|since| since.elapsed() >= timing.reveal_delay)
+                            && capture_press.is_some_and(|press| {
+                                press.at.elapsed() >= timing.reveal_delay
+                                    && keys
+                                        .lock()
+                                        .unwrap()
+                                        .held
+                                        .is_some_and(|held| held.id == press.id)
+                            })
+                            && !recording.buffer.lock().unwrap().finished
                         {
                             capture_revealed = true;
+                            if config.mute_other_apps {
+                                start_guard(&mut guarded, next_id);
+                            }
                             let _ = events.send(Event::Recording(recording.buffer.clone()));
                             if config.asr_backend == AsrBackend::Gemini {
                                 live = Some(start_live(&config, live_abort.clone()));
@@ -836,9 +962,11 @@ fn spawn_with_timing(
                         }
                         // Only the engine knows which capture this EOF belongs to.
                         // A delayed GTK frame must never stop the next recording.
-                        phase.store(PROCESSING, Ordering::SeqCst);
                         trace!("capture.auto_stop");
-                        Command::Stop(Instant::now())
+                        Command::Stop {
+                            press: capture_press.unwrap().id,
+                            at: Instant::now(),
+                        }
                     } else {
                         if let Some(stt) = &pending_assistant_stt {
                             if stt.id == next_id
@@ -862,7 +990,7 @@ fn spawn_with_timing(
                                 let active_paste =
                                     pasting.as_ref().is_some_and(|job| !job.cancelled);
                                 if pending.is_empty() && !active_paste {
-                                    phase.store(IDLE, Ordering::SeqCst);
+                                    settle_phase(IDLE, None);
                                     let _ = events.send(Event::Done(String::new()));
                                 }
                                 handle_assistant_transcript(
@@ -935,11 +1063,16 @@ fn spawn_with_timing(
                 // A late transcript (including inline approval) must not reopen
                 // a dismissed chat or authorize an action in the next one.
                 let recording = capture_mode == CaptureMode::Assistant && capture.is_some();
+                let mut dismissed_press = None;
                 if recording {
-                    capture_started = None;
+                    dismissed_press = capture_press.take().map(|key| key.id);
                     capture_mode = CaptureMode::Dictation;
                     live = None;
-                    drop(capture.take());
+                    if let Some(mut recording) = capture.take() {
+                        recording.request_stop();
+                        stop_guard(&mut guarded);
+                        thread::spawn(move || drop(recording));
+                    }
                     let _ = volume.send((next_id, 100));
                 }
                 if (pending_assistant_stt.take().is_some() || recording)
@@ -947,7 +1080,7 @@ fn spawn_with_timing(
                     && pending.is_empty()
                     && pasting.is_none()
                 {
-                    phase.store(IDLE, Ordering::SeqCst);
+                    settle_phase(IDLE, dismissed_press);
                     let _ = events.send(Event::Done(String::new()));
                 }
                 if assistant_card.visible {
@@ -958,11 +1091,18 @@ fn spawn_with_timing(
                 }
             }
             match command {
-                Command::Shutdown => {
+                Command::Shutdown(done) => {
                     live_abort.store(true, Ordering::SeqCst);
-                    assistant.shutdown();
-                    drop(capture.take());
+                    if let Some(mut recording) = capture.take() {
+                        recording.request_stop();
+                        thread::spawn(move || drop(recording));
+                    }
                     let _ = volume.send((next_id, 100));
+                    assistant.shutdown();
+                    mic_guard.close();
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
                     break;
                 }
                 Command::DismissAssistant => {}
@@ -1024,6 +1164,11 @@ fn spawn_with_timing(
                         next.assistant_enabled
                     );
                     config = next;
+                    if !config.mute_other_apps {
+                        stop_guard(&mut guarded);
+                    } else if capture.is_some() && capture_revealed {
+                        start_guard(&mut guarded, next_id);
+                    }
                     if !config.noise_reduction {
                         noise.release();
                     }
@@ -1036,7 +1181,9 @@ fn spawn_with_timing(
                         loading = Some(load_model(&config, &events));
                     }
                 }
-                Command::Start(at) => {
+                Command::Start(press) => {
+                    newest_dequeued.set(press.id);
+                    let at = press.at;
                     if capture.is_some() {
                         trace!("capture.duplicate");
                         continue;
@@ -1053,7 +1200,7 @@ fn spawn_with_timing(
                         CaptureMode::Dictation
                     };
                     if config.asr_backend == AsrBackend::Gemini {
-                        phase.store(RECORDING, Ordering::SeqCst);
+                        settle_phase(RECORDING, Some(press.id));
                     }
                     next_id += 1;
                     last_audio = (0, Instant::now());
@@ -1071,9 +1218,18 @@ fn spawn_with_timing(
                     match result {
                         Ok(recording) => {
                             capture_mode = mode;
-                            capture_started = Some(at);
+                            capture_press = Some(press);
                             if mode == CaptureMode::Assistant {
                                 capture_revealed = true;
+                                if config.mute_other_apps
+                                    && keys
+                                        .lock()
+                                        .unwrap()
+                                        .held
+                                        .is_some_and(|held| held.id == press.id)
+                                {
+                                    start_guard(&mut guarded, next_id);
+                                }
                                 let follow_up = assistant_card.visible;
                                 assistant
                                     .prewarm(&config.assistant_model, &config.assistant_effort);
@@ -1097,15 +1253,25 @@ fn spawn_with_timing(
                                     loading = Some(load_model(&config, &events));
                                 }
                                 let _ = volume.send((next_id, config.system_volume_percent));
-                            } else if config.assistant_enabled
+                            } else if (config.assistant_enabled
+                                || config.hotkey_mode == HotkeyMode::RightAlt)
                                 && timing.reveal_delay > Duration::ZERO
                             {
-                                // Defer overlay and volume ducking briefly so a quick tap
-                                // for double-tap or card dismiss never causes UI flicker.
+                                // Briefly buffer audio without any desktop side-effects.
+                                // Taps and AltGr typing must not mute a call or blink the overlay.
                                 capture_revealed = false;
                             } else {
                                 capture_revealed = true;
                                 // Start capture BEFORE launching model I/O. Every sample is retained.
+                                if config.mute_other_apps
+                                    && keys
+                                        .lock()
+                                        .unwrap()
+                                        .held
+                                        .is_some_and(|held| held.id == press.id)
+                                {
+                                    start_guard(&mut guarded, next_id);
+                                }
                                 let _ = events.send(Event::Recording(recording.buffer.clone()));
                                 if config.asr_backend == AsrBackend::Gemini {
                                     live = Some(start_live(&config, live_abort.clone()));
@@ -1118,8 +1284,9 @@ fn spawn_with_timing(
                         }
                         Err(e) => {
                             trace!("capture.failed");
+                            stop_guard(&mut guarded);
                             let active_paste = pasting.as_ref().is_some_and(|job| !job.cancelled);
-                            phase.store(
+                            settle_phase(
                                 if pending.is_empty()
                                     && pending_assistant_stt.is_none()
                                     && !active_paste
@@ -1128,7 +1295,7 @@ fn spawn_with_timing(
                                 } else {
                                     PROCESSING
                                 },
-                                Ordering::SeqCst,
+                                Some(press.id),
                             );
                             let _ = events.send(Event::Error(format!("{e:#}")));
                         }
@@ -1147,13 +1314,14 @@ fn spawn_with_timing(
                     live_abort.store(true, Ordering::SeqCst);
                     live_abort = Arc::new(AtomicBool::new(false));
                     live = None;
-                    pending_assistant_stt = None;
+                    let interrupted_stt = pending_assistant_stt.take().is_some();
                     let was_recording = capture.is_some();
-                    capture_started = None;
+                    capture_press = None;
                     capture_mode = CaptureMode::Dictation;
                     capture_revealed = true;
                     if let Some(mut recording) = capture.take() {
                         recording.request_stop();
+                        stop_guard(&mut guarded);
                         let id = next_id;
                         thread::spawn(move || {
                             diagnostics::set_take(id);
@@ -1178,24 +1346,22 @@ fn spawn_with_timing(
                         // subsequent paste cannot race with its in-flight wl-copy.
                         job.cancelled = true;
                     }
-                    if was_recording || !pending.is_empty() || active_paste {
+                    if was_recording || interrupted_stt || !pending.is_empty() || active_paste {
                         pending.clear();
-                        phase.store(IDLE, Ordering::SeqCst);
+                        settle_phase(IDLE, None);
                     }
-                    if was_assistant_recording && assistant_card.visible {
-                        if assistant_card.turns.is_empty() {
-                            assistant_card = AssistantCardState::default();
-                        } else {
-                            assistant_card.phase = "ready".into();
-                            assistant_card.activity = "Asistan".into();
-                        }
-                        let _ = events.send(Event::AssistantCard(assistant_card.clone()));
+                    if was_assistant_recording || interrupted_stt {
+                        finish_interrupted_question(&mut assistant_card, &events);
                     }
                     if !was_silent {
                         let _ = events.send(Event::Done("Kayıt iptal edildi".into()));
                     }
                 }
-                Command::Stop(at) => {
+                Command::Stop { press, at } => {
+                    if !capture_press.is_some_and(|current| current.id == press) {
+                        trace!("release.stale");
+                        continue;
+                    }
                     let Some(mut recording) = capture.take() else {
                         trace!("release.ignored");
                         continue;
@@ -1204,7 +1370,7 @@ fn spawn_with_timing(
                     let revealed = capture_revealed;
                     capture_mode = CaptureMode::Dictation;
                     capture_revealed = true;
-                    let started = capture_started.take();
+                    let started = capture_press.take().map(|press| press.at);
                     let min_hold = if mode == CaptureMode::Assistant {
                         timing.assistant_min_hold
                     } else {
@@ -1221,6 +1387,7 @@ fn spawn_with_timing(
                         mode
                     );
                     recording.request_stop();
+                    stop_guard(&mut guarded);
                     if revealed {
                         let _ = volume.send((next_id, 100));
                     }
@@ -1244,25 +1411,19 @@ fn spawn_with_timing(
                         if is_clean_tap {
                             pending_tap = Some(at);
                         }
-                        if mode == CaptureMode::Assistant && assistant_card.visible {
-                            if assistant_card.turns.is_empty() {
-                                assistant_card = AssistantCardState::default();
-                            } else {
-                                assistant_card.phase = "ready".into();
-                                assistant_card.activity = "Asistan".into();
-                            }
-                            let _ = events.send(Event::AssistantCard(assistant_card.clone()));
+                        if mode == CaptureMode::Assistant {
+                            finish_interrupted_question(&mut assistant_card, &events);
                         }
                         let active_paste = pasting.as_ref().is_some_and(|job| !job.cancelled);
                         if pending.is_empty() && pending_assistant_stt.is_none() && !active_paste {
-                            phase.store(IDLE, Ordering::SeqCst);
+                            settle_phase(IDLE, Some(press));
                             if !is_clean_tap {
                                 let _ = events.send(Event::Done("Kayıt çok kısa".into()));
                             } else if revealed {
                                 let _ = events.send(Event::Done(String::new()));
                             }
                         } else {
-                            phase.store(PROCESSING, Ordering::SeqCst);
+                            settle_phase(PROCESSING, Some(press));
                             if !is_clean_tap || revealed {
                                 let _ = events.send(Event::Processing);
                             }
@@ -1281,7 +1442,7 @@ fn spawn_with_timing(
                             loading = Some(load_model(&config, &events));
                         }
                     }
-                    phase.store(PROCESSING, Ordering::SeqCst);
+                    settle_phase(PROCESSING, Some(press));
                     if mode == CaptureMode::Assistant {
                         let _ = events.send(Event::AssistantTranscribing);
                         assistant_card.visible = true;
@@ -1367,7 +1528,7 @@ fn spawn_with_timing(
                             resident.clear();
                         }
                         resident.finish_use(Instant::now());
-                        phase.store(IDLE, Ordering::SeqCst);
+                        settle_phase(IDLE, Some(press));
                         let _ = events.send(Event::Done(String::new()));
                         if !abort.load(Ordering::SeqCst) {
                             handle_assistant_transcript(
@@ -1379,6 +1540,8 @@ fn spawn_with_timing(
                                 &config,
                                 &events,
                             );
+                        } else {
+                            finish_interrupted_question(&mut assistant_card, &events);
                         }
                         continue;
                     }
@@ -1393,7 +1556,7 @@ fn spawn_with_timing(
                     }
                     resident.finish_use(Instant::now());
                     // Silent takes leave loading to be reaped by the idle loop.
-                    phase.store(IDLE, Ordering::SeqCst);
+                    settle_phase(IDLE, Some(press));
                     let _ = events.send(outcome);
                 }
             }
@@ -1442,6 +1605,267 @@ mod tests {
         let capture = Capture::from_command(command)?;
         capture.buffer.lock().unwrap().samples = vec![0.2; audio::CAPTURE_RATE / 2];
         Ok(capture)
+    }
+
+    fn fixture_config(backend: AsrBackend, tag: &str) -> (Config, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "jw-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let model_path = match backend {
+            AsrBackend::Whisper => {
+                let model = root.join("dummy-whisper.bin");
+                std::fs::write(&model, []).unwrap();
+                model
+            }
+            AsrBackend::Qwen3 => {
+                let model = root.join("dummy-qwen");
+                std::fs::create_dir_all(&model).unwrap();
+                for name in [".ready", "config.json", "model.safetensors.index.json"] {
+                    std::fs::write(model.join(name), []).unwrap();
+                }
+                model
+            }
+            AsrBackend::Gemini => unreachable!(),
+        };
+        (
+            Config {
+                asr_backend: backend,
+                model_path,
+                noise_reduction: false,
+                ..Config::default()
+            },
+            root,
+        )
+    }
+
+    fn wait_event(
+        receiver: &mpsc::Receiver<Event>,
+        mut accepted: impl FnMut(&Event) -> bool,
+    ) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if accepted(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn queued_local_double_tap_preserves_second_release() {
+        for backend in [AsrBackend::Whisper, AsrBackend::Qwen3] {
+            for release_while_queued in [false, true] {
+                let (config, root) = fixture_config(backend, "queued-release");
+                let scratch = root.clone();
+                let (events, receiver) = mpsc::channel();
+                let (opened, opened_rx) = mpsc::channel();
+                let (unblock, blocked) = mpsc::channel();
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                let (guard, probe) = mic_guard::Control::test_probe();
+                let limit = Duration::from_secs(5);
+                let controller = spawn_with_guard(
+                    config,
+                    events,
+                    move || {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            opened.send(()).unwrap();
+                            blocked.recv_timeout(limit).unwrap();
+                        }
+                        fake_capture()
+                    },
+                    |_, _| Loading::new(|_| anyhow::bail!("synthetic model")),
+                    |_, _, _| unreachable!(),
+                    |_, _| unreachable!(),
+                    move |tx| {
+                        Assistant::spawn_with(
+                            scratch.join("no-cli"),
+                            scratch.join("workspace"),
+                            Arc::new(|_| unreachable!()),
+                            tx,
+                        )
+                    },
+                    Timing {
+                        min_hold: Duration::from_secs(15),
+                        assistant_min_hold: Duration::from_secs(15),
+                        tap_max: Duration::from_secs(4),
+                        double_tap_window: Duration::from_secs(4),
+                        reveal_delay: Duration::from_secs(10),
+                    },
+                    |_| guard,
+                );
+                assert!(controller.start());
+                opened_rx.recv_timeout(limit).unwrap();
+                // Force Press2 to be queued before the engine can process Stop1.
+                controller.stop();
+                assert!(controller.start());
+                if release_while_queued {
+                    controller.stop();
+                }
+                unblock.send(()).unwrap();
+                wait_event(&receiver, |e| matches!(e, Event::AssistantRecording { .. }));
+                if !release_while_queued {
+                    controller.stop();
+                }
+                wait_event(
+                    &receiver,
+                    |e| matches!(e, Event::Done(message) if message == "Kayıt çok kısa"),
+                );
+                assert_eq!(controller.phase.load(Ordering::SeqCst), IDLE);
+                if !release_while_queued {
+                    assert_eq!(probe.recv_timeout(limit).unwrap(), 2);
+                    assert_eq!(probe.recv_timeout(limit).unwrap(), 0);
+                }
+                controller.shutdown_and_wait();
+                assert!(
+                    probe.try_recv().is_err(),
+                    "quiet tap(s) should not mute any stream"
+                );
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+    }
+
+    #[test]
+    fn old_take_cannot_set_idle_after_newer_queued_press_has_been_released() {
+        let keys = KeyState {
+            last_id: 2,
+            held: None,
+        };
+        assert!(!keys.owns_phase(1, Some(1)));
+        assert!(!keys.owns_phase(1, None));
+        assert!(keys.owns_phase(2, Some(2)));
+        assert!(keys.owns_phase(2, None));
+    }
+
+    #[test]
+    fn altgr_typing_does_not_arm_guard_but_a_held_take_does() {
+        for assistant_enabled in [false, true] {
+            let (mut config, root) = fixture_config(AsrBackend::Whisper, "altgr-guard");
+            config.assistant_enabled = assistant_enabled;
+            config.hotkey_mode = HotkeyMode::RightAlt;
+            let (events, receiver) = mpsc::channel();
+            let (capture_open, opened) = mpsc::channel();
+            let (guard, probe) = mic_guard::Control::test_probe();
+            let limit = Duration::from_secs(5);
+            let controller = spawn_with_guard(
+                config,
+                events,
+                move || {
+                    let capture = fake_capture()?;
+                    capture_open.send(()).unwrap();
+                    Ok(capture)
+                },
+                |_, _| Loading::new(|_| anyhow::bail!("synthetic model")),
+                |_, _, _| unreachable!(),
+                |_, _| unreachable!(),
+                {
+                    let scratch = root.clone();
+                    move |tx| {
+                        Assistant::spawn_with(
+                            scratch.join("no-cli"),
+                            scratch.join("workspace"),
+                            Arc::new(|_| unreachable!()),
+                            tx,
+                        )
+                    }
+                },
+                Timing {
+                    min_hold: Duration::from_secs(2),
+                    assistant_min_hold: Duration::from_secs(2),
+                    tap_max: Duration::from_millis(400),
+                    double_tap_window: Duration::from_millis(500),
+                    reveal_delay: Duration::from_millis(250),
+                },
+                |_| guard,
+            );
+            assert!(controller.start());
+            opened.recv_timeout(limit).unwrap();
+            controller.cancel(); // AltGr + another key
+            let until = Instant::now() + limit;
+            while controller.phase.load(Ordering::SeqCst) != IDLE {
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(probe.try_recv().is_err());
+            assert!(
+                !receiver
+                    .try_iter()
+                    .any(|e| matches!(e, Event::MicGuard(..) | Event::Recording(_)))
+            );
+
+            assert!(controller.start());
+            opened.recv_timeout(limit).unwrap();
+            let event = wait_event(&receiver, |e| matches!(e, Event::MicGuard(..)));
+            assert!(matches!(
+                event,
+                Event::MicGuard(2, mic_guard::State::Preparing)
+            ));
+            wait_event(&receiver, |e| matches!(e, Event::Recording(_)));
+            assert_eq!(probe.recv_timeout(limit).unwrap(), 2);
+            controller.stop();
+            assert_eq!(probe.recv_timeout(limit).unwrap(), 0);
+            controller.shutdown_and_wait();
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn mic_guard_stops_before_local_model_finishes() {
+        let (mut config, root) = fixture_config(AsrBackend::Whisper, "guard-stop");
+        config.assistant_enabled = false;
+        let (events, receiver) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let held = Arc::new(Mutex::new(Some(held)));
+        let (guard, probe) = mic_guard::Control::test_probe();
+        let limit = Duration::from_secs(5);
+        let controller = spawn_with_guard(
+            config,
+            events,
+            fake_capture,
+            move |_, _| {
+                let held = held.lock().unwrap().take().unwrap();
+                Loading::new(move |_| {
+                    held.recv_timeout(limit).unwrap();
+                    anyhow::bail!("synthetic model failure");
+                })
+            },
+            |_, _, _| unreachable!(),
+            |_, _| unreachable!(),
+            {
+                let scratch = root.clone();
+                move |tx| {
+                    Assistant::spawn_with(
+                        scratch.join("no-cli"),
+                        scratch.join("workspace"),
+                        Arc::new(|_| unreachable!()),
+                        tx,
+                    )
+                }
+            },
+            Timing::dictation_only(Duration::ZERO),
+            |_| guard,
+        );
+        assert!(controller.start());
+        assert_eq!(probe.recv_timeout(limit).unwrap(), 1);
+        wait_event(&receiver, |e| matches!(e, Event::Recording(_)));
+        controller.stop();
+        assert_eq!(probe.recv_timeout(limit).unwrap(), 0);
+        assert_eq!(controller.phase.load(Ordering::SeqCst), PROCESSING);
+        release.send(()).unwrap();
+        wait_event(
+            &receiver,
+            |e| matches!(e, Event::Error(message) if message.contains("synthetic model failure")),
+        );
+        controller.shutdown_and_wait();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1524,6 +1948,7 @@ mod tests {
         let controller = spawn_with(
             Config {
                 asr_backend: AsrBackend::Gemini,
+                mute_other_apps: false,
                 ..Config::default()
             },
             events,
@@ -1712,6 +2137,7 @@ mod tests {
         let controller = spawn_with_min_hold(
             Config {
                 asr_backend: AsrBackend::Gemini,
+                mute_other_apps: false,
                 ..Config::default()
             },
             events,
@@ -2215,6 +2641,7 @@ mod tests {
         let (paste, pasted) = mpsc::channel();
         let workspace = root.join("workspace");
         let bin = mock_bin.clone();
+        let (capture_updates, captured_updates) = mpsc::channel();
         let timing = Timing {
             min_hold: Duration::from_millis(250),
             assistant_min_hold: Duration::from_millis(60),
@@ -2240,7 +2667,10 @@ mod tests {
                 sessions.send(reply).unwrap();
                 Session::controlled(response)
             },
-            move |tx| Assistant::spawn_with(bin, workspace, Arc::new(|_| unreachable!()), tx),
+            move |tx| {
+                capture_updates.send(tx.clone()).unwrap();
+                Assistant::spawn_with(bin, workspace, Arc::new(|_| unreachable!()), tx)
+            },
             timing,
         );
         let limit = Duration::from_secs(3);
@@ -2313,6 +2743,50 @@ mod tests {
         };
         assert_eq!(card2.turns[1].question, "Peki Euro?");
         assert_eq!(card2.turns[1].answer, "Cevap 2");
+
+        // Access updates belong to the chat, even while a follow-up is held.
+        assert!(controller.start());
+        controller.stop();
+        assert!(controller.start());
+        let updates = captured_updates.recv_timeout(limit).unwrap();
+        wait_event(
+            &receiver,
+            |e| matches!(e, Event::AssistantCard(card) if card.phase == "listening"),
+        );
+        updates
+            .send(AssistantUpdate::ToolAccess {
+                chat_id: 0,
+                approved: true,
+            })
+            .unwrap();
+        updates
+            .send(AssistantUpdate::ToolAccess {
+                chat_id: 99,
+                approved: false,
+            })
+            .unwrap();
+        wait_event(
+            &receiver,
+            |e| matches!(e, Event::AssistantCard(card) if card.phase == "listening" && card.tools_approved),
+        );
+        controller.cancel();
+        let card = wait_event(
+            &receiver,
+            |e| matches!(e, Event::AssistantCard(card) if card.phase == "ready"),
+        );
+        assert!(matches!(card, Event::AssistantCard(card) if card.tools_approved));
+        updates
+            .send(AssistantUpdate::ToolAccess {
+                chat_id: 0,
+                approved: false,
+            })
+            .unwrap();
+        wait_event(
+            &receiver,
+            |e| matches!(e, Event::AssistantCard(card) if card.phase == "ready" && !card.tools_approved),
+        );
+        // Consume the canceled mock session; it must not receive a new question.
+        drop(replies.recv_timeout(limit).unwrap());
 
         // Button responses and voice decisions resolve the same turn.
         let speak = |text: &str| {

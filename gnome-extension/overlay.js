@@ -3,6 +3,7 @@ import Cogl from 'gi://Cogl';
 import GdkPixbuf from 'gi://GdkPixbuf';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -26,6 +27,9 @@ const SCREEN_XML = `<node>
 // Enough for small UI text, and well inside AGY's per-request media limit.
 const MAX_SHOT_EDGE = 2560;
 const now = () => GLib.get_monotonic_time() / 1e6;
+const MIC_NOTICE_STYLE = 'padding: 6px 12px; border-radius: 10px;';
+const MIC_NOTICE_READY = `${MIC_NOTICE_STYLE} background-color: rgba(16, 16, 20, 0.95); color: white;`;
+const MIC_NOTICE_WARNING = `${MIC_NOTICE_STYLE} background-color: #402113; color: #fff4dc; border: 1px solid #ec9b54;`;
 
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot_stage_to_content');
 Gio._promisify(Shell.Screenshot, 'composite_to_stream');
@@ -84,6 +88,14 @@ export default class Overlay {
         this._area.connect('repaint', () => this._paint());
         // A non-reactive actor needs no input region or keyboard grab.
         Main.uiGroup.add_child(this._area);
+        this._micProtection = new St.Label({
+            reactive: false, can_focus: false, visible: false,
+            style: MIC_NOTICE_READY,
+        });
+        const micText = this._micProtection.get_clutter_text();
+        micText.set_line_wrap(true);
+        micText.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR);
+        Main.uiGroup.add_child(this._micProtection);
         Main.layoutManager.connectObject('monitors-changed', () => this._position(), this._area);
         Main.layoutManager.panelBox.connectObject('notify::height', () => this._position(), this._area);
         this._timeline = new Clutter.Timeline({
@@ -112,6 +124,19 @@ export default class Overlay {
             APP, IFACE, 'Words', PATH, null, Gio.DBusSignalFlags.NONE,
             (_bus, _sender, _path, _iface, _signal, params) =>
                 this._animation.words(...params.deep_unpack()));
+        this._micStatus = Gio.DBus.session.signal_subscribe(
+            APP, IFACE, 'MicProtection', PATH, null, Gio.DBusSignalFlags.NONE,
+            (_bus, _sender, _path, _iface, _signal, params) => {
+                const [message, warning] = params.deep_unpack();
+                if (!message) {
+                    this._micProtection.hide();
+                    return;
+                }
+                this._micProtection.text = message;
+                this._micProtection.set_style(warning ? MIC_NOTICE_WARNING : MIC_NOTICE_READY);
+                this._micProtection.show();
+                this._position();
+            });
         this._assistantCard = Gio.DBus.session.signal_subscribe(
             APP, IFACE, 'AssistantCard', PATH, null, Gio.DBusSignalFlags.NONE,
             (_bus, _sender, _path, _iface, _signal, params) => {
@@ -179,6 +204,7 @@ export default class Overlay {
                 this._appOwner = owner;
             }, () => {
                 this._appOwner = null;
+                this._micProtection.hide();
                 this._animation.update('hidden');
                 this.cardState = null;
                 this._card.hideImmediate();
@@ -225,7 +251,7 @@ export default class Overlay {
         // The stage is painted synchronously during this call. Leave our own
         // pill and card out of it without touching their animations or hover.
         const shooter = new Shell.Screenshot();
-        const ours = [this._area, ...this._card.captureActors()].filter(Boolean);
+        const ours = [this._area, this._micProtection, ...this._card.captureActors()].filter(Boolean);
         ours.forEach(actor => actor.set_opacity_override(0));
         let pending;
         try {
@@ -267,6 +293,22 @@ export default class Overlay {
         const bottom = panel.visible ? panel.y + panel.height : monitor.y;
         this._area.set_size(WIDTH * scale, HEIGHT * scale);
         this._area.set_position(Math.round(center - WIDTH * scale / 2), Math.ceil(bottom));
+        if (this._micProtection.visible) {
+            const margin = 8 * scale;
+            const laneStart = center + 96 * scale;
+            const edge = monitor.x + monitor.width - margin;
+            this._micProtection.set_width(-1);
+            const [, natural] = this._micProtection.get_preferred_width(-1);
+            const lane = edge - laneStart;
+            // Alongside the capsule when there is room; on small monitors
+            // move to the bottom-right rather than sliding across the capsule.
+            const alongside = lane >= Math.min(natural, 200 * scale);
+            const width = Math.max(1, Math.floor(Math.min(natural, alongside ? lane : monitor.width - 2 * margin)));
+            this._micProtection.set_width(width);
+            const [, height] = this._micProtection.get_preferred_height(width);
+            const y = alongside ? bottom + margin : monitor.y + monitor.height - height - margin;
+            this._micProtection.set_position(Math.round(edge - width), Math.ceil(Math.max(monitor.y, y)));
+        }
     }
 
     _tick() {
@@ -308,7 +350,7 @@ export default class Overlay {
         this._exported = false;
         this._screen = null;
         // Also handles a partially initialized replacement if enable() failed.
-        for (const id of [this._assistantCard, this._words, this._subscription]) {
+        for (const id of [this._assistantCard, this._words, this._subscription, this._micStatus]) {
             if (id)
                 Gio.DBus.session.signal_unsubscribe(id);
         }
@@ -317,6 +359,7 @@ export default class Overlay {
         this._timeline?.stop();
         this._card?.destroy();
         this._area?.destroy();
+        this._micProtection?.destroy();
         this.cardState = null;
     }
 }

@@ -20,7 +20,7 @@ pub enum AsrBackend {
     Gemini,
 }
 
-pub const DEFAULT_ASSISTANT_MODEL: &str = "gemini-4-hydrogen";
+pub const DEFAULT_ASSISTANT_MODEL: &str = "gemini-helium";
 pub const DEFAULT_ASSISTANT_EFFORT: &str = "low";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,6 +36,8 @@ pub struct Config {
     pub use_gpu: bool,
     pub noise_reduction: bool,
     pub system_volume_percent: u8,
+    /// Mute other programs' microphone streams while recording.
+    pub mute_other_apps: bool,
     pub hotkey_mode: HotkeyMode,
     pub assistant_enabled: bool,
     pub assistant_model: String,
@@ -55,6 +57,7 @@ impl Default for Config {
             use_gpu: true,
             noise_reduction: true,
             system_volume_percent: 100,
+            mute_other_apps: true,
             hotkey_mode: HotkeyMode::Portal,
             assistant_enabled: true,
             assistant_model: DEFAULT_ASSISTANT_MODEL.into(),
